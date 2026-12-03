@@ -1,0 +1,99 @@
+resources:
+  schemas:
+    control_schema:
+      catalog_name: ${var.control_catalog}
+      name: ${var.control_schema_name}
+      comment: >-
+        SQL Server to Delta migration: event log, key manifests, quarantine,
+        control table, and the staging tables while a load is running
+      # The log is what lets a multi-day load resume. Destroy refuses.
+      lifecycle:
+        prevent_destroy: true
+      # The schema's owner is the deploying user, not run_as, so the identity
+      # that runs the job gets its rights here. Readers get nothing in this
+      # schema: unfinished staging tables stay out of their sight.
+      grants:
+        - principal: ${var.run_as_principal}
+          privileges:
+            - USE_SCHEMA
+            - CREATE_TABLE
+            - SELECT
+            - MODIFY
+
+  jobs:
+    sqlserver_to_bronze:
+      name: SQL Server to bronze (federated migrator)
+      description: >-
+        Plans from one narrow pass, copies key ranges through the foreign
+        catalog, checks the stored bytes of every row against the SHA-256 the
+        source sent, repairs by key, and publishes only what verified.
+      max_concurrent_runs: 1   # the migrator also refuses a second session on the same run id
+      queue:
+        enabled: true
+
+      parameters:
+        - name: run_id
+          default: ${var.load_name}
+        - name: config_path
+          default: ${workspace.file_path}/conf/tables.json
+        - name: target_schema
+          default: ${var.target_schema}
+        - name: control_schema
+          default: ${var.control_catalog}.${resources.schemas.control_schema.name}
+
+      job_clusters:
+        - job_cluster_key: migration
+          new_cluster:
+            # The fetchSize read option needs Databricks Runtime 16.1 or above.
+            spark_version: 16.4.x-scala2.12
+            node_type_id: ${var.node_type}
+            num_workers: ${var.workers}
+            data_security_mode: SINGLE_USER
+            single_user_name: ${var.run_as_principal}
+            azure_attributes:
+              availability: ON_DEMAND_AZURE   # an evicted node costs SQL Server a range read
+            spark_conf:
+              # The migrator retries a failed read itself, with backoff and with
+              # fewer streams. Spark's own 4 immediate task attempts would hit
+              # SQL Server four times before the migrator even hears of it.
+              spark.task.maxFailures: "1"
+              # Timestamp keys and SQL Server date-times need a zone without
+              # daylight saving; the migrator refuses timestamp keys otherwise.
+              spark.sql.session.timeZone: UTC
+            custom_tags:
+              workload: sqlserver-migration
+
+      tasks:
+        - task_key: migrate
+          job_cluster_key: migration
+          description: All tables in the config, one after another, under one run id
+          spark_python_task:
+            python_file: ../jobs/run_migration.py
+            parameters:
+              - --config
+              - "{{job.parameters.config_path}}"
+              - --run-id
+              - "{{job.parameters.run_id}}"
+              - --target-schema
+              - "{{job.parameters.target_schema}}"
+              - --control-schema
+              - "{{job.parameters.control_schema}}"
+          # A retry resumes and is cheap for SQL Server: verified ranges are
+          # skipped, a blocked range is not read again, and documents that
+          # failed verification are fetched by key. The interval is longer than
+          # the migrator's lease (240 s), so a retry after a crash is let in.
+          max_retries: 3
+          min_retry_interval_millis: 300000
+          retry_on_timeout: true
+
+      health:
+        rules:
+          - metric: RUN_DURATION_SECONDS
+            op: GREATER_THAN
+            value: 604800   # a week: tell someone, do not stop the load
+
+      email_notifications:
+        on_failure:
+          - ${var.notify}
+        on_duration_warning_threshold_exceeded:
+          - ${var.notify}

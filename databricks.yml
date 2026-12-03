@@ -1,0 +1,81 @@
+# Declarative Automation Bundle for the federated migrator.
+#
+#   databricks bundle validate -t dev
+#   databricks bundle deploy   -t dev
+#   databricks bundle run sqlserver_to_bronze -t dev
+#
+# Not validated against a workspace from where this was written: run
+# `bundle validate` before the first deploy.
+bundle:
+  name: federated-migrator
+  # Pinned on purpose. The platform default moved from terraform to direct;
+  # change this deliberately (set direct, run `databricks bundle migrate`).
+  engine: terraform
+
+include:
+  - resources/*.yml
+
+variables:
+  target_schema:
+    description: catalog.schema that receives the migrated tables. Must exist; the bundle does not create it
+    default: main.bronze
+  control_catalog:
+    description: >-
+      Catalog of the control schema (event log, key manifests, quarantine, control table and staging).
+      Keep it the same catalog as target_schema: staging is published by a rename, which cannot leave its catalog
+    default: main
+  control_schema_name:
+    default: migration
+  migration_sp_app_id:
+    description: Application ID (UUID, not the display name) of the migration service principal
+    default: 00000000-0000-0000-0000-000000000000
+  run_as_principal:
+    description: Identity the single-user job cluster runs as
+    default: ${workspace.current_user.userName}
+  notify:
+    description: Who is told when the job fails or runs long. A person or a list address, not a service principal
+    default: ${workspace.current_user.userName}
+  node_type:
+    description: The copy is bound by the link and by SQL Server, not by CPU; small nodes are enough
+    default: Standard_D8ds_v5
+  workers:
+    default: 4
+  load_name:
+    description: Run id of the load. A new job run with the same value RESUMES it; change it to start over
+    default: initial-load-1
+
+targets:
+  dev:
+    mode: development
+    default: true
+    run_as:
+      user_name: ${workspace.current_user.userName}
+    presets:
+      name_prefix: "[dev ${workspace.current_user.short_name}] "
+      trigger_pause_status: PAUSED
+      tags:
+        project: sqlserver-migration
+        env: dev
+    variables:
+      workers: 2
+      load_name: dev-load-1
+      # Dev must never write where prod reads. Point these at a development
+      # catalog before the first dev deploy. In development mode the bundle
+      # also prefixes the control schema's name; the job receives the real
+      # name through ${resources.schemas.control_schema.name}.
+      target_schema: dev.bronze
+      control_catalog: dev
+
+  prod:
+    mode: production
+    run_as:
+      # Application ID UUID, never the display name. The SP must itself hold
+      # every grant the job uses: see sql/grants.sql.
+      service_principal_name: ${var.migration_sp_app_id}
+    presets:
+      trigger_pause_status: UNPAUSED
+      tags:
+        project: sqlserver-migration
+        env: prod
+    variables:
+      run_as_principal: ${var.migration_sp_app_id}

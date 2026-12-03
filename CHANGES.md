@@ -1,0 +1,118 @@
+# Changes in 0.4
+
+Two additions, both on Databricks only. SQL Server is asked for nothing new.
+Neither shortens a load that runs without trouble: that time is set by the
+link and by how fast SQL Server reads.
+
+## Digests and a Merkle tree
+
+- **Final gate without a join.** Each range records a digest of its keys (at
+  planning, from the manifest, and again when it is verified, from staging)
+  and a digest of its rows (key, length, payload hash). Digests add up, so
+  the gate is one scan of the staged keys, lengths and hashes, compared with
+  the totals of what the ranges recorded. 0.3 joined every staged key to the
+  manifest. Only when the totals differ are the ranges compared one by one,
+  and only those that differ are repaired.
+- **Measured** on local Spark, 3 million rows, 2 cores: the join of 0.3 took
+  6.0 s, the scan 0.6 s. The first form tried, sums of SHA-256 values, took
+  15.0 s, slower than the join it was meant to replace, and was dropped for
+  two 64-bit hashes per row. The cryptographic statement about the table is
+  the Merkle root, not these sums.
+- **Keys are reconciled range by range, during the copy.** A range no longer
+  counts as verified on rows and bytes alone; its key digest must equal the
+  plan's. A wrong key set is found when the range is verified, not at the end.
+- **One root for the table.** `result.merkle_root`, the `REPORT` event and the
+  table property `fm.merkle_root`. The tree is defined in `merkle.py`; a test
+  recomputes a table's root from the fixture alone.
+- **Proof per document.** `prove(target, run_id, key)` and `verify_proof()`.
+- A hash rewritten in staging after verification, with keys, counts and
+  lengths unchanged, is now found and located (new test).
+
+## Bisection of failed reads
+
+- After a read of a range fails or times out, the next attempt asks the
+  manifest what is missing from staging and reads only that, in pieces of at
+  most half the range; each further failure halves the pieces again (down to
+  1/64). 0.3 read the whole range again every time.
+- Pieces that landed are kept, within a run and across restarts. The number
+  of failures a range has had is read from the log, so a new job run starts
+  where the last one stopped halving.
+- A handful of missing keys (up to `REPAIR_KEYS`) still goes to the repair by
+  key, which asks the source for less than a stretch would.
+
+## Other
+
+- `batch_rows` default is 1,000,000 (was 5,000,000), so a range of a table
+  without a length column fits one tree.
+- `fm_log` has three new columns (`keys`, `leaves`, `merkle`), `fm_quarantine`
+  one (`keys`). Tables written by 0.3 or 0.2 get them added.
+- New setting `merkle` (on). New class attributes `BISECT`, `MAX_SPLITS`.
+
+Still open: nothing has run on Databricks (see the README for what the local
+tests cannot cover), and a document replaced on the source by one of the same
+length after it was copied is not noticed.
+
+# Changes in 0.3
+
+0.3 follows two decisions taken after the review of 0.2: the source hash is
+kept for every row, and SQL Server is asked for as little as possible while
+every check and repair runs on Databricks. The letters refer to the items of
+that review.
+
+## What changed in how a run works
+
+| | 0.2 | 0.3 |
+|---|---|---|
+| Hash check | `assert_true` inside the read. One mismatch failed the write and the whole range was discarded and read again | The read carries no check. Rows are stored, the stored bytes are hashed and compared with the source's SHA-256, and only documents that fail are read again, by key |
+| One document that cannot be verified | Blocked the table; every run read its range again, several times | Read twice, then set aside in `fm_quarantine` with its key and the reason. `on_bad` decides whether the rest is published |
+| Source changed after planning | The range was read again on every resume; `accept` copied without reconciling anything | `fail`: blocked, and not asked about again. `follow`: re-planned from a key-and-length read; only documents that differ are fetched |
+| Range landed twice | Published under `accept` | Found by count, located by a key-and-length read, repaired by key, under either setting |
+| Final gate fails | Every range was read back and re-hashed | The differing keys name their ranges; only those are repaired |
+| Source down | Every remaining range went through all its attempts | Streams pause, one read probes, the run stops after repeated failed probes |
+| Spark task retries | 4 immediate attempts per failed read | 1 (set on the job cluster); the migrator retries with backoff |
+
+## Review items
+
+**Fixed, with a test that fails on 0.2 behaviour**
+
+- A1, A2: `drift="accept"` no longer exists; `follow` reconciles every key, and a range that lands twice is repaired under any setting.
+- A3: a final-gate failure invalidates only the ranges that hold the differing keys.
+- A4, C3, F3: land-then-verify, repair by key, quarantine, `spark.task.maxFailures: 1`, and a read ratio (`result.read_ratio`, `src_bytes` in `fm_log`).
+- A5, F4: drift is decided from one key-and-length read of the range and resolved on Databricks.
+- A6: timestamp keys are refused unless the session time zone has no daylight saving; the last range of a timestamp key ends at the next whole millisecond, so a `datetime2(7)` value above what Spark saw is not dropped and no literal carries more than three fractional digits.
+- A7: a failed log write in the error path no longer aborts the table.
+- A8: the spot-check query in `sql/source_view.sql` uses inclusive bounds, matching `fm_log.lo` and `fm_log.hi`.
+- A9: an empty plan gives status `EMPTY` unless `allow_empty=True`, and is not scanned again.
+- B2: pre-flight reads the query plan for the key predicate and fetches up to three small documents by key with a deadline. The same documents show whether the hash and length columns mean what the run assumes.
+- B5: per-read deadline with cancellation, circuit breaker, one stream cut per incident, and the controller settles on the last level that paid off instead of one above it.
+- B6: one session per run (lease with heartbeat, `takeover=True`).
+- B7: a payload above `max_doc_mb` stops the run at planning, with the keys.
+- B8: target and control schemas are bundle variables per target and reach the job as parameters.
+- B9: publish rights are proven with a throw-away table before the source is read at all.
+- C4: default range size is 4 GB.
+- C5: `file_mb` and `compression` settings (compression default unchanged).
+- C6: `fm_control` lowers the stream ceiling or pauses a running load.
+- C8: `cleanup()` for abandoned runs.
+- D3: tail load (`append=True`) and `compare()`.
+- D4: staging is built in the control schema, out of readers' sight.
+- D5: `after_publish` statements and optional lineage columns.
+- D6: a `REPORT` event with the final figures.
+- E1, E2, E3: job settings, grants on the schema resource, exact `--table` match, schema overrides on the command line.
+- Also new: an error that would repeat for every range stops the run at the first one; a stop between the narrow pass and the plan does not scan the source again; a log table written by 0.2 gets its new columns added.
+
+**Withdrawn because they would add work on SQL Server**
+
+- B3 (control totals queried from the source), B4 (database snapshot or replica), C1 (moving the source), C2 (native T-SQL through `remote_query`), C7 (Lakeflow Connect), D1 (hashing the other columns in the view).
+
+**Open**
+
+- B1: nothing has run on Databricks. The README lists what the local tests cannot cover and the steps of a first run.
+- D2: date-time columns are listed in the pre-flight warning; the type mapping itself still has to be checked on one known row.
+- A document replaced on the source by one of the same length after it was copied is not noticed. If documents can change in place, the table needs a change marker (a `rowversion` or modified date) and this tool needs to read it in the narrow pass; that is not built.
+
+## Settings
+
+- Removed: `drift="accept"` (accepted as an alias of `follow`).
+- New: `staging_schema`, `on_bad`, `max_doc_mb`, `file_mb`, `compression`, `allow_empty`, `lineage`, `preflight`, `after_publish`; `append` and `takeover` on `migrate()`.
+- Changed defaults: `batch_gb` 8 to 4; staging moves from the target schema to the control schema.
+- `fm_log` has four new columns (`exp_max`, `src_bytes`, `held`, `owner`); two new tables, `fm_quarantine` and `fm_control`.
