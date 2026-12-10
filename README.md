@@ -103,6 +103,80 @@ bytes stored. It is 1.0 when nothing was read twice; the job log and the
   while the first is alive. A session that died loses the run after four
   minutes; `takeover=True` skips the wait.
 
+## Validating the documents
+
+The load proves the copy holds **the same bytes** as SQL Server. It does not
+say what those bytes are: a document that was broken in the source is copied
+exactly and breaks later, when somebody parses it. `validate()` answers that,
+after the load, on the Delta copy alone. SQL Server is asked for nothing.
+
+```python
+report = m.validate("main.bronze.docs", run_id="docs-2026-12",
+                    xsd="/Volumes/main/bronze/schemas/doc.xsd")   # or None, or {"Invoice": ..., "*": ...}
+print(report["text"])
+```
+
+Every document goes through five layers and gets the name of the first one it
+fails:
+
+| Layer | Question | Status when it fails |
+|---|---|---|
+| Bytes | Do the stored bytes hash to the SHA-256 the load recorded, the value the Merkle leaf commits to? Hashed again in Python, a third implementation next to SQL Server's and Spark's | `HASH_MISMATCH` |
+| Container | Is it a zip archive, a gzip stream (what SQL Server's `COMPRESS` writes) or plain XML? Read from the first bytes, per document, so a table may mix them | `UNKNOWN_FORMAT`, `EMPTY`, `ENCRYPTED` |
+| Unpacking | Does it decompress to its end, and match the checksum the archive carries? | `CORRUPT`, `TOO_LARGE` |
+| Well-formed | Does it parse as XML, in the encoding the document itself declares (UTF-8, UTF-16, ISO-8859-2, ...)? | `MALFORMED` |
+| Schema | Is it valid against the XSD for its root element? | `INVALID`, `NO_SCHEMA` |
+
+A document that passes is `VALID`, or `WELL_FORMED` when no XSD was given.
+
+- **Nothing is unpacked to storage.** A payload is decompressed as a stream
+  into the parser and elements are dropped as they close. Measured on one
+  core: a 46 MB document (one 30 MB text and two million small elements,
+  16 MB zipped) took 1.6 s well-formed only and 4.1 s with an XSD, with about
+  65 MB of memory on top of the payload; a single text is held whole.
+- **Any compression, any encoding.** The format is read from the bytes and
+  the encoding from the document. For documents whose declaration is wrong
+  (UTF-16 text that still says `encoding="utf-8"` is the usual case from SQL
+  Server), `xml_encoding="UTF-16LE"` overrides it.
+- **Archives with attachments.** When an archive names any file `*.xml`,
+  those are the documents and the other files are only unpacked. When it
+  names none, every file must be a document.
+- **Safe on hostile input.** External entities are not fetched, nothing is
+  read from the network, and `max_unpacked_mb` (4096) stops an archive that
+  unpacks without end.
+- **Resumable.** It works through the ranges the run verified, one at a
+  time. A validated range is never validated again; after a stop, start it
+  again. `ranges=20` validates twenty ranges for a first look at the failure
+  rate.
+- **Tied to the Merkle root.** Each result row carries the SHA-256 of the
+  bytes that were validated, and each range is checked for holding the number
+  of rows the run verified. So a verdict belongs to a document the root
+  covers, and a row that changed after it was published is found
+  (`HASH_MISMATCH`, and the range is listed as changed).
+
+Results are two tables in the control schema: `fm_xml` has one row per
+document (`k`, `status`, `format`, `encoding`, `root`, sizes, `sha256`, the
+first errors with a line number), `fm_xml_ranges` one row per validated
+range. To parse only what passed, join `fm_xml` to the table on its key. A
+pass is identified by its rules (the XSD files' hashes, the encoding
+override, the size limit) in the column `xsd`; changing the XSD starts a new
+pass and keeps the rows of the old one.
+
+The sign-off shows a validation line. It decides the verdict only with
+`require_valid=True` (`"require_valid": true` on the table in the config):
+then every published run must be validated to its last range and every
+document must have passed. Without it, findings are reported and the copy is
+still READY, because the copy is exact: the document was broken in the source.
+
+What it needs: `lxml` on the driver and the workers (Databricks Runtime ships
+it; the self-test's line "document validation" says what your workers have).
+Documents reach the Python workers as Arrow batches sized from the largest
+document; where a cluster cannot run Arrow they travel as plain rows instead,
+and the log says so. XSD 1.0 only (lxml has no 1.1). Put the XSD files, with
+everything they include, on a Unity Catalog volume so that the workers can
+read them. Validation is CPU work: budget roughly the time of decompressing
+and parsing every document once, twice with an XSD.
+
 ## Proof
 
 Every row is a leaf of a Merkle tree: `SHA-256(00 ‖ key ‖ 00 ‖ payload hash)`,
@@ -236,6 +310,7 @@ The job parameter `mode` says what a run does:
 | load (`sqlserver_to_bronze`), retried 3 times | `migrate` | Copy, verify, repair, publish (the default) | Each range once |
 | | `plan` | Plans every table and stops | One narrow pass per table |
 | | `tail` | Adds the rows above each target's largest key. Use a new `run_id`. Nothing new is a success | The new rows |
+| | `validate` | Checks every stored document as an archive, as XML and against the table's `"xsd"`. Use the run id of the load (or of the tail load) it should cover. Resumes | Nothing |
 | checks (`migration_checks`), never retried | `selftest` | Proves the compute and, for every table in the config, the federation hint and the key predicate (the default) | One key value and one count by key per table |
 | | `signoff` | Compares source and copy, spot-checks the other columns, prints READY or NOT READY | One narrow pass and 200 rows by key per table |
 
@@ -253,7 +328,7 @@ installs, tests and CI.
 
 ## What was tested, and what was not
 
-`python3 tests/test_local.py` (or `pytest`) runs 52 tests on a real local Spark, with zipped
+`python3 tests/test_local.py` (or `pytest`) runs 54 tests on a real local Spark, with zipped
 XML payloads whose hashes and digests are computed independently in Python.
 Every statement sent towards the source is recorded, and the tests assert how
 often the source was read: one narrow pass, each range once, and by-key reads
@@ -266,7 +341,12 @@ row cap that keeps a tree for every range, the settings for large documents,
 the largest-document range going first, the change marker, the spot check, the
 sign-off and its files, the self-test, and the job's modes; 0.5.1 added one
 that runs every query of `sql/monitoring.sql` against a real event log, and
-checks on the two jobs of the bundle. All 52 pass on
+checks on the two jobs of the bundle. 0.6 added two for validation: one
+checks single payloads layer by layer (zip, gzip and plain; UTF-8, UTF-16 and
+ISO-8859-2; truncated, damaged, encrypted, oversized, malformed, invalid), the
+other validates a published table with broken documents in it, stops and
+resumes, loses a range mark on purpose, and asserts that the source was asked
+for nothing. All 54 pass on
 Spark 3.5.10 (the line Databricks Runtime 16.4 is built on) and on Spark
 4.0.5; CI (`.github/workflows/ci.yml`) runs both on every pull request.
 

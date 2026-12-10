@@ -69,7 +69,9 @@ def spark():
                   .config("spark.sql.catalog.nopush.url", "jdbc:derby:memory:fed;create=true")
                   .config("spark.sql.catalog.nopush.driver", "org.apache.derby.jdbc.EmbeddedDriver")
                   .config("spark.sql.catalog.nopush.pushDownPredicate", "false")
-                  .config("spark.driver.extraJavaOptions", f"-Dderby.stream.error.file={_dir}/derby.log")
+                  .config("spark.driver.extraJavaOptions", f"-Dderby.stream.error.file={_dir}/derby.log "
+                          # Arrow (the document validation) on Spark 3.5 with Java 11 or later needs this
+                          "-Dio.netty.tryReflectionSetAccessible=true")
                   .getOrCreate())
         _spark.sparkContext.setLogLevel("OFF")
         for schema in (SRC, TGT, CTL):
@@ -1473,7 +1475,8 @@ def test_selftest_proves_the_platform_without_reading_a_payload():
     out = m.selftest(source, "id", doc_mb=1, docs=6, run_id="selftest-local")
     status = {c["name"]: c["status"] for c in out["checks"]}
     assert out["ok"] and "FAIL" not in status.values(), out["text"]
-    assert len(status) == 14 and status["idempotent writes"] == "SKIP", out["text"]  # Parquet here; Delta on Databricks
+    assert len(status) == 15 and status["idempotent writes"] == "SKIP", out["text"]
+    assert status["document validation"] == "PASS" and "lxml" in {c["name"]: c for c in out["checks"]}["document validation"]["detail"]  # Parquet here; Delta on Databricks
     for name in ("tables and appends", "write options", "delete by key", "rename into the target schema", "table properties",
                  "merkle tree", "overlapping writes", "cancel a hung read", "large documents", "source schema",
                  "source read with hint", "single-key probe"):
@@ -1529,8 +1532,9 @@ def test_job_modes_and_the_shipped_config():
     spec = importlib.util.spec_from_file_location("run_migration_modes", os.path.join(root, "jobs", "run_migration.py"))
     job = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(job)
-    assert job.MODES == ("migrate", "plan", "selftest", "tail", "signoff")
-    entry = {"source": "c.s.t", "key": "id", "change_marker": "rv", "after_publish": []}
+    assert job.MODES == ("migrate", "plan", "selftest", "tail", "validate", "signoff")
+    entry = {"source": "c.s.t", "key": "id", "change_marker": "rv", "after_publish": [], "xsd": "/x.xsd",
+             "xml_encoding": "UTF-16LE", "require_valid": True}
     assert job.for_migrate(entry) == {"source": "c.s.t", "key": "id", "after_publish": []}
     with open(os.path.join(root, "conf", "tables.json"), encoding="utf-8") as handle:
         config = json.load(handle)
@@ -1556,6 +1560,11 @@ def test_job_modes_and_the_shipped_config():
         assert not spark().catalog.tableExists(f"{TGT}.mode_docs"), "plan must not copy"
         assert job.main(base + ["--run-id", "modes-1"]) == 0 and count(f"{TGT}.mode_docs") == 40
         assert job.main(base + ["--run-id", "modes-1", "--mode", "signoff"]) == 0
+        # validate: the documents of that run, on the copy. Complete is success, whatever it finds.
+        assert job.main(base + ["--run-id", "modes-1", "--mode", "validate"]) == 0
+        checked = spark().sql(f"SELECT status, COUNT(*) AS n FROM {CTL}.fm_xml WHERE run_id = 'modes-1' GROUP BY status").collect()
+        assert {r["status"]: r["n"] for r in checked} == {"WELL_FORMED": 40}, checked
+        assert job.main(base + ["--run-id", "no-such-run", "--mode", "validate"]) == 1
         spark().createDataFrame([(900,) + documents(n=1)[0][1:]], DOC_SCHEMA).write.format("parquet").mode("append").saveAsTable(source)
         assert job.main(base + ["--run-id", "modes-1", "--mode", "signoff"]) == 1, "a new document on the source: not ready"
         assert job.main(base + ["--run-id", "modes-tail-1", "--mode", "tail"]) == 0 and count(f"{TGT}.mode_docs") == 41
@@ -1610,17 +1619,20 @@ def test_monitoring_queries_run_against_a_real_log():
     m.fail_reads = {1: 1}
     assert m.migrate(source, run_id="mon-1", **DOCS).status == "PUBLISHED"
     assert m.selftest(platform=False, source=source, key="id", run_id="mon-1")["ok"]  # the worst case: it shares the run id
+    assert m.validate(f"{TGT}.mon_docs", "mon-1")["ok"]
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     with open(os.path.join(root, "sql", "monitoring.sql"), encoding="utf-8") as handle:
         text = handle.read().replace("main.migration", CTL).replace("'initial-load-1'", "'mon-1'")
     queries = [q.strip() for q in re.split(r";\s*\n", text) if re.sub(r"--.*", "", q).strip()]
-    assert len(queries) == 9
+    assert len(queries) == 11
     results = [[r.asDict() for r in spark().sql(q).collect()] for q in queries]
     progress = [r for r in results[0] if r["tbl"] == f"{TGT}.mon_docs"]
     assert len(results[0]) == 1 and progress[0]["verified"] == progress[0]["ranges"] and progress[0]["pct_done"] == 100.0, results[0]
     assert progress[0]["rows_verified"] == 150 and results[3][0]["read_ratio"] >= 1.0, (progress, results[3])
     assert [r["kind"] for r in results[4]] == ["retry"] and results[6] == [], (results[4], results[6])
     assert results[8] == [], f"the alert fired for a published load or for a self-test: {results[8]}"
+    assert len(results[9]) == 1 and results[9][0]["documents"] == 150 and results[9][0]["findings"] == 0, results[9]
+    assert results[9][0]["ranges_validated"] == progress[0]["ranges"] and results[10] == [], (results[9], results[10])
 
     # ... and it does fire for a load that was started, is not published, and went silent.
     stale = make_source("mon_stale", rows)
@@ -1632,6 +1644,242 @@ def test_monitoring_queries_run_against_a_real_log():
 
 
 # ---------------------------------------------------------------------- runner
+
+
+# ------------------------------------------------------------- validation
+XSD = """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:element name="doc"><xs:complexType>
+    <xs:sequence><xs:element name="body" type="xs:string"/></xs:sequence>
+    <xs:attribute name="id" type="xs:long" use="required"/>
+  </xs:complexType></xs:element>
+</xs:schema>"""
+GOOD_XML = b"<?xml version='1.0'?><doc id='7'><body>text</body></doc>"
+
+
+def zip_of(*files, method=zipfile.ZIP_DEFLATED):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", method) as archive:
+        for i, data in enumerate(files):
+            archive.writestr(f"{'abcdef'[i]}.xml", data)
+    return buf.getvalue()
+
+
+def gzip_of(data):
+    import gzip
+
+    return gzip.compress(data)
+
+
+def damaged(xml=GOOD_XML):
+    """A stored (not deflated) archive with one letter of its document changed:
+    the XML still parses, the archive no longer matches its own checksum."""
+    data = bytearray(zip_of(xml, method=zipfile.ZIP_STORED))
+    at = data.index(b"text")
+    data[at] = ord("T")
+    return bytes(data)
+
+
+def doc_row(doc_id, payload):
+    return (doc_id, dt.date(2024, 1, 1), payload, hashlib.sha256(payload).digest(), len(payload))
+
+
+def xsd_file(text=XSD):
+    path = os.path.join(_dir or tempfile.gettempdir(), f"fm_doc_{time.time_ns()}.xsd")  # _dir exists once Spark does
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    return path
+
+
+def test_a_document_is_checked_in_layers_and_every_failure_has_its_own_name():
+    """xmlcheck.check on bytes alone: container, unpacking, XML, XSD. No Spark."""
+    from federated_migrator import xmlcheck
+
+    schemas = xmlcheck.load_schemas({"*": xsd_file()})
+
+    def status(data, **options):
+        options.setdefault("schemas", schemas)
+        return xmlcheck.check(data, **options)
+
+    # the same valid document, however it is packed and encoded
+    packed = zip_of(GOOD_XML)
+    found = status(packed, expect=hashlib.sha256(packed).digest())
+    assert found["status"] == "VALID" and found["format"] == "zip" and found["entries"] == 1, found
+    assert found["unpacked_bytes"] == len(GOOD_XML) and found["packed_bytes"] == len(packed) and found["root"] == "doc"
+    assert found["sha256"] == hashlib.sha256(packed).hexdigest() and found["encoding"] == "UTF-8" and found["error"] is None
+    assert (status(gzip_of(GOOD_XML))["status"], status(gzip_of(GOOD_XML))["format"]) == ("VALID", "gzip")
+    assert (status(GOOD_XML)["status"], status(GOOD_XML)["format"]) == ("VALID", "xml")
+    polish = "<?xml version='1.0' encoding='{}'?><doc id='7'><body>zażółć gęślą jaźń</body></doc>"
+    for encoding in ("UTF-16", "ISO-8859-2", "UTF-8"):
+        for pack in (zip_of, gzip_of, bytes):
+            found = status(pack(polish.format(encoding).encode(encoding)))
+            assert found["status"] == "VALID" and found["encoding"] == encoding, (encoding, pack.__name__, found)
+    assert status(b"\xef\xbb\xbf" + GOOD_XML)["status"] == "VALID", "a byte order mark is part of XML"
+
+    # which XSD, if any
+    assert status(packed, schemas=None)["status"] == "WELL_FORMED"
+    assert status(packed, schemas={"doc": schemas["*"]})["status"] == "VALID"  # by the root element's name
+    other = status(packed, schemas={"{urn:x}doc": schemas["*"]})
+    assert other["status"] == "NO_SCHEMA" and "root element doc" in other["error"], other
+
+    # each layer fails under its own name, and the first failing layer names the document
+    invalid = status(zip_of(b"<doc><body>x</body><extra/></doc>"))
+    assert invalid["status"] == "INVALID" and "'id'" in invalid["error"] and "extra" in invalid["error"], invalid
+    malformed = status(zip_of(b"<doc id='1'>\n<body>x</bod></doc>"))
+    assert malformed["status"] == "MALFORMED" and malformed["line"] == 2 and "mismatch" in malformed["error"], malformed
+    assert status(zip_of(b""))["status"] == "MALFORMED"
+    assert status(packed[:-30])["status"] == "CORRUPT"  # the end of the archive is missing
+    checksum = status(damaged())
+    assert checksum["status"] == "CORRUPT" and "CRC" in checksum["error"], "parses as XML, fails the archive's checksum"
+    assert status(gzip_of(GOOD_XML)[:-12])["status"] == "CORRUPT"
+    cut = status(gzip_of(GOOD_XML * 50)[:60])
+    assert cut["status"] == "CORRUPT", f"a truncated stream is a broken archive, not XML that ends early: {cut}"
+    assert status(b"\x00\x01\x02 not a document")["status"] == "UNKNOWN_FORMAT"
+    assert status(None)["status"] == status(b"")["status"] == status(zip_of())["status"] == "EMPTY"
+    wrong = status(packed, expect=hashlib.sha256(b"other").digest())
+    assert wrong["status"] == "HASH_MISMATCH" and wrong["format"] is None, "the bytes are not the verified ones: look no further"
+    two = status(zip_of(GOOD_XML, b"<doc id='2'><body>x</doc>"))
+    assert two["status"] == "MALFORMED" and two["entries"] == 2 and two["error"].startswith("b.xml: "), two
+    assert status(zip_of(GOOD_XML, GOOD_XML))["status"] == "VALID"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:  # the document and an attachment that is not XML
+        archive.writestr("scan.pdf", b"%PDF-1.7 \x00\x01 not xml")
+        archive.writestr("Doc.XML", GOOD_XML)
+    mixed = status(buf.getvalue())
+    assert mixed["status"] == "VALID" and mixed["entries"] == 2 and mixed["root"] == "doc", mixed
+    with zipfile.ZipFile(buf2 := io.BytesIO(), "w") as archive:  # no file is named *.xml: every file has to be a document
+        archive.writestr("payload", GOOD_XML)
+        archive.writestr("other", b"not xml")
+    assert status(buf2.getvalue())["status"] == "MALFORMED"
+    bomb = zip_of(b"<doc id='1'><body>" + b" " * 5_000_000 + b"</body></doc>")
+    assert len(bomb) < 20_000 and status(bomb, max_unpacked=1_000_000)["status"] == "TOO_LARGE"
+    assert status(bomb)["status"] == "VALID"
+    locked = bytearray(zip_of(GOOD_XML, method=zipfile.ZIP_STORED))
+    locked[locked.rindex(b"PK\x01\x02") + 8] |= 1
+    assert status(bytes(locked))["status"] == "ENCRYPTED"
+    # an external entity is not fetched, and a document cannot make the check itself fail
+    outside = b"<?xml version='1.0'?><!DOCTYPE doc [<!ENTITY e SYSTEM 'file:///etc/hostname'>]><doc id='1'><body>&e;</body></doc>"
+    assert status(outside)["status"] in ("VALID", "INVALID")
+    assert xmlcheck.check(packed, schemas={"*": object()})["status"] == "ERROR"
+    assert set(xmlcheck.MEANING) == set(xmlcheck.STATUSES) and set(xmlcheck.GOOD) < set(xmlcheck.STATUSES)
+
+
+def test_validation_reads_only_the_copy_resumes_by_range_and_feeds_the_signoff():
+    from federated_migrator import validation
+
+    good = documents(n=120, outliers=0)
+    extra = {
+        1001: zip_of(b"<doc id='1001'><body>x</bod></doc>"),      # MALFORMED
+        1002: zip_of(b"<doc><body>no id</body></doc>"),            # INVALID
+        1003: GOOD_XML,                                            # not packed at all: VALID
+        1004: gzip_of(GOOD_XML),                                   # gzip: VALID
+        1005: damaged(),                                           # CORRUPT, and an exact copy of the source
+        1006: b"\x00\x01\x02 not a document",                      # UNKNOWN_FORMAT
+    }
+    rows = good + [doc_row(doc_id, payload) for doc_id, payload in extra.items()]
+    source, target = make_source("xml_docs", rows), f"{TGT}.xml_docs"
+    m, tap = migrator(batch_gb=12_000 / 1024**3)
+    rid = run_id("xml")
+    assert m.migrate(source, run_id=rid, **DOCS).status == "PUBLISHED"
+    asked = list(tap.statements)
+    planned = len(events(rid, target, "PLAN"))
+    assert planned > 4, planned
+    xsd = xsd_file()
+
+    def stored(where="1=1"):
+        return {r["k"]: r.asDict() for r in spark().sql(
+            f"SELECT * FROM {CTL}.fm_xml WHERE run_id = '{rid}' AND tbl = '{target}' AND {where}").collect()}
+
+    first = m.validate(target, rid, xsd=xsd, ranges=2)  # a first look
+    assert first["validated"] == 2 and not first["complete"] and not first["ok"] and "not finished" in first["text"], first["text"]
+    part = stored()
+    assert 0 < len(part) < len(rows)
+    appends = counting(m, "_append")
+    done = m.validate(target, rid, xsd=xsd)
+    assert done["complete"] and done["validated"] == done["ranges"] == planned and appends["n"] == 2 * (planned - 2), done["text"]
+    assert done["documents"] == len(rows) and done["findings"] == 4 and not done["ok"] and not done["changed_ranges"]
+    assert done["by_status"] == {"VALID": 122, "MALFORMED": 1, "INVALID": 1, "CORRUPT": 1, "UNKNOWN_FORMAT": 1}, done["by_status"]
+    assert "4 document(s) with findings" in done["text"] and "key 1001: MALFORMED" in done["text"], done["text"]
+    assert [e["k"] for e in done["examples"]] == ["1001", "1002", "1005", "1006"]
+    table = stored()
+    assert len(table) == len(rows) and {k: v["ts"] for k, v in part.items()} == {k: table[k]["ts"] for k in part}, \
+        "a validated range must not be validated again"
+    by_id = {str(r[0]): r for r in rows}
+    assert all(v["sha256"] == by_id[k][3].hex() and v["packed_bytes"] == by_id[k][4] for k, v in table.items()), \
+        "the hash computed again in Python must be the one the Merkle leaf commits to"
+    assert (table["1003"]["format"], table["1004"]["format"], table["7"]["format"]) == ("xml", "gzip", "zip")
+    assert table["1002"]["status"] == "INVALID" and "'id'" in table["1002"]["error"] and table["1005"]["status"] == "CORRUPT"
+    assert table["7"]["root"] == "doc" and table["7"]["unpacked_bytes"] > 0 and table["7"]["entries"] == 1
+    again = m.validate(target, rid, xsd=xsd)
+    assert again["by_status"] == done["by_status"] and appends["n"] == 2 * (planned - 2), "nothing is left to do"
+    since = tap.statements[len(asked):]
+    assert since and not [q for q in since if qn(source) in q], "validation must not ask the source for anything"
+
+    # New rules are a new pass. A mark that was lost (driver gone between the two writes) costs no second check.
+    real, lose = m._append, {"n": 1}
+
+    def flaky(df, name, **options):
+        if name.endswith("fm_xml_ranges") and lose["n"]:
+            lose["n"] -= 1
+            raise RuntimeError("driver lost before the range was marked (injected)")
+        return real(df, name, **options)
+
+    m._append = flaky
+    try:
+        m.validate(target, rid)
+        raise AssertionError("the injected failure did not surface")
+    except RuntimeError as exc:
+        assert "injected" in str(exc)
+    plain = m.validate(target, rid)
+    m._append = real
+    assert plain["complete"] and plain["rules"] != done["rules"] and plain["xsd"] is None, plain["text"]
+    assert plain["by_status"] == {"WELL_FORMED": 123, "MALFORMED": 1, "CORRUPT": 1, "UNKNOWN_FORMAT": 1}, plain["by_status"]
+    assert len(stored(f"xsd = '{plain['rules']}'")) == len(rows) == count(
+        f"{CTL}.fm_xml", f"run_id = '{rid}' AND xsd = '{plain['rules']}'"), "a range written twice"
+
+    # The sign-off reports it, and decides on it only when asked to.
+    options = dict(source_bytes="bytes_src", payload="payload", source_hash="sha256_src")
+    report = m.signoff(source, "id", **options)
+    assert report["ready"] and report["validation"]["findings"] == 3 and "validation  126 document(s)" in report["text"], report["text"]
+    strict = m.signoff(source, "id", require_valid=True, **options)
+    assert not strict["ready"] and "validation has findings" in strict["reasons"][0], strict["text"]
+
+    # A clean table: required and passed. And a row that changed after it was published is found.
+    clean_source, clean = make_source("xml_clean", documents(n=30, outliers=0)), f"{TGT}.xml_clean"
+    rid2 = run_id("xml-clean")
+    assert m.migrate(clean_source, run_id=rid2, **DOCS).status == "PUBLISHED"
+    before = m.signoff(clean_source, "id", require_valid=True, **options)
+    assert not before["ready"] and "not validated" in before["reasons"][0] and "validation  not run" in before["text"]
+    passed = m.validate(clean, rid2, xsd={"doc": xsd}, transport="rows")  # without Arrow
+    assert passed["ok"] and passed["by_status"] == {"VALID": 30} and "every document passed" in passed["text"], passed["text"]
+    try:
+        m.validate(clean, rid2, xsd=xsd, max_unpacked_mb=7, transport="pigeon")
+        raise AssertionError("accepted an unknown transport")
+    except ConfigError as exc:
+        assert "transport is one of" in str(exc)
+    assert m.signoff(clean_source, "id", require_valid=True, **options)["ready"]
+    swapped = (5, dt.date(2024, 1, 1), zip_of(GOOD_XML), hashlib.sha256(b"what the run verified").digest(), 1)
+    spark().createDataFrame([swapped], DOC_SCHEMA).write.format("parquet").mode("append").saveAsTable(clean)
+    later = m.validate(clean, rid2, xsd=xsd, max_unpacked_mb=100)
+    assert later["by_status"] == {"VALID": 30, "HASH_MISMATCH": 1} and later["changed_ranges"] and not later["ok"], later["text"]
+    assert "changed" in later["text"]
+
+    # What cannot work is said before a single document is read.
+    for bad, said in (({"xsd": os.path.join(_dir, "missing.xsd")}, "cannot be read"),
+                      ({"xsd": xsd_file("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'><xs:element/></xs:schema>")}, "does not compile"),
+                      ({"xsd": 5}, "xsd is a path")):
+        try:
+            m.validate(clean, rid2, **bad)
+            raise AssertionError(f"accepted {bad}")
+        except ConfigError as exc:
+            assert said in str(exc), exc
+    try:
+        m.validate(clean, "no-such-run")
+        raise AssertionError("validated a run that does not exist")
+    except ConfigError as exc:
+        assert "not published" in str(exc)
+    assert validation.summary(m, f"{TGT}.never_validated", {"x"}) is None
+
+
 def main(argv):
     wanted = [a.lower() for a in argv]
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)

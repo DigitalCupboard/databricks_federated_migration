@@ -13,4 +13,4 @@ from .sql import ConfigError
 __all__ = ["FederatedTableMigrator", "Result", "Batch", "Aimd", "ConfigError", "IntegrityError", "DriftError",
            "StillChanging", "SourceUnavailable", "classify", "add_digests", "pushdown_verdict", "merkle", "verify_proof",
            "proof_root"]
-__version__ = "0.5.1"
+__version__ = "0.6.0"

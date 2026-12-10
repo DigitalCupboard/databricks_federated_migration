@@ -1,3 +1,66 @@
+# Changes in 0.6
+
+0.6 adds validation of the documents themselves. Until now the tool proved
+that the copy holds the same bytes as the source (SHA-256 per document, a
+Merkle root per table) and said nothing about what the bytes are. The copy
+path is unchanged, and SQL Server is asked for nothing new.
+
+## Added
+
+- **`validate(target, run_id, xsd=...)`** (job `mode=validate`): every stored
+  document is hashed again, unpacked as a stream, parsed as XML and, with an
+  XSD, validated against its schema. Five layers, one status per document
+  (`VALID`, `WELL_FORMED`, `NO_SCHEMA`, `INVALID`, `MALFORMED`, `TOO_LARGE`,
+  `CORRUPT`, `ENCRYPTED`, `UNKNOWN_FORMAT`, `EMPTY`, `HASH_MISMATCH`). See
+  "Validating the documents" in the README.
+- **Format and encoding are read from each document.** zip, gzip and plain
+  XML are told apart by their first bytes; the encoding comes from the XML
+  declaration or byte order mark. `xml_encoding` overrides a wrong
+  declaration.
+- **No unpacked copy.** Payloads are decompressed into the parser as a
+  stream; nothing is written but one result row per document (`fm_xml`) and
+  one per range (`fm_xml_ranges`).
+- **Resumable by range**, on the plan of the run it validates. `ranges=N`
+  for a first look.
+- **Bound to the Merkle evidence.** The SHA-256 computed in Python is held
+  against the hash the load recorded, and each range against the row count
+  the run verified. A row that changed after it was published is found.
+- **Sign-off** shows a validation line; `require_valid` makes it decide.
+- **Self-test** has a 15th line, "document validation": whether the workers
+  can run the check, with which lxml, and how documents reach them.
+- **Two monitoring queries** (10: progress of a pass, 11: findings by kind).
+- New modules `xmlcheck.py` (one payload, pure Python, no Spark) and
+  `validation.py` (the pass over a table).
+
+## Decisions worth knowing
+
+- `mode=validate` belongs to the load job, because it resumes and a retry is
+  cheap. It ends successfully when every range is validated, **whatever it
+  found**: findings are printed and counted, and the sign-off decides.
+- A broken document does not make the copy NOT READY unless you ask for it.
+  The copy is exact; the document was broken in the source.
+- The XML is parsed once for well-formedness and a second time against the
+  XSD. Validating in one pass blurs the two answers: a truncated document
+  was reported as a schema violation when I tried it.
+- Documents reach the Python workers as Arrow batches, sized from the largest
+  document, and as plain rows where a cluster cannot run Arrow. Both ways are
+  tested.
+- The code is shipped to the workers by value, so the package does not have
+  to be installed on them. `lxml` does.
+
+## Tests
+
+54 tests (two new). Tested on Spark 4.0.5 with both transports. On Spark
+3.5.10 the Arrow transport could not run on the machine the tests were
+developed on (it has Java 21, which that Spark's Arrow does not support), so
+there the fallback to plain rows was tested and Arrow was not. CI uses Java 17
+and Databricks Runtime 16.4 its own Java; on both Arrow is expected to run,
+and the self-test says which transport your cluster uses.
+
+Still open: nothing has run on Databricks, and the bundle has not been
+validated against a workspace. Whether Databricks Runtime 16.4 ships `lxml`
+was not confirmed from its release notes; the self-test answers it.
+
 # Changes in 0.5.1
 
 A review of 0.5 for bugs, before its first live run. Seven defects, all in

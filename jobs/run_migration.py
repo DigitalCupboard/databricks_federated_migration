@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Job entry point: one config file, one run id, five things it can do.
+"""Job entry point: one config file, one run id, six things it can do.
 
     python jobs/run_migration.py --config conf/tables.json --run-id docs-2026-12 --mode migrate
 
@@ -13,6 +13,10 @@
   --mode migrate    copy, verify, repair, publish (the default)
   --mode tail       add the rows above each target's largest key (append=True);
                     use a NEW run id for every tail load
+  --mode validate   after a load or a tail load, with ITS run id: check every
+                    stored document as an archive, as XML and, when the table
+                    entry has "xsd", against its schema. Reads the Delta copy
+                    only. Resumes: validated ranges are skipped
   --mode signoff    after the last tail load: compare source and copy, spot-check
                     the other columns, print the sign-off report. One narrow pass
 
@@ -24,7 +28,10 @@ Server again. Change the run id only to start a load from scratch.
 Exit code
   0  migrate: every table is PUBLISHED (PLANNED for plan, VERIFIED when a table
      sets "publish": false); tail: the same, or EMPTY when nothing new was
-     found; selftest: no check failed; signoff: every table READY
+     found; selftest: no check failed; signoff: every table READY; validate:
+     every range of every table was validated. Documents with findings are
+     printed and counted, and do NOT fail the run: the sign-off decides
+     (set "require_valid": true on the table)
   1  anything else. A retry of migrate is cheap: it reads only what is missing.
 """
 
@@ -40,8 +47,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from federated_migrator import FederatedTableMigrator  # noqa: E402
 
-MODES = ("migrate", "plan", "selftest", "tail", "signoff")
-NOT_FOR_MIGRATE = ("change_marker",)  # keys of a table entry that only signoff reads
+MODES = ("migrate", "plan", "selftest", "tail", "validate", "signoff")
+NOT_FOR_MIGRATE = ("change_marker", "xsd", "xml_encoding", "require_valid")  # keys only validate and signoff read
 
 
 def selected(tables: list, wanted: str | None) -> list:
@@ -72,6 +79,7 @@ def signoff(migrator: FederatedTableMigrator, tables: list) -> int:
     for table in tables:
         options = {name: table.get(name) for name in ("target", "source_bytes", "payload", "source_hash", "snapshot",
                                                       "change_marker")}
+        options["require_valid"] = bool(table.get("require_valid"))
         try:
             reports.append(migrator.signoff(table["source"], table["key"], **options))
         except Exception as exc:  # e.g. the target does not exist: that is a verdict, and the next table still gets one
@@ -81,6 +89,21 @@ def signoff(migrator: FederatedTableMigrator, tables: list) -> int:
     for report in reports:
         print(report["text"])
     return 0 if all(report["ready"] for report in reports) else 1
+
+
+def validate(migrator: FederatedTableMigrator, tables: list, run_id: str) -> int:
+    reports = []
+    for table in tables:
+        try:
+            target = migrator._target(table["source"], table.get("target"))
+            reports.append(migrator.validate(target, run_id, xsd=table.get("xsd"), xml_encoding=table.get("xml_encoding")))
+        except Exception as exc:  # the next table still gets its pass
+            logging.getLogger("federated_migrator").error("validation of %s failed: %s", table["source"], exc)
+            reports.append({"complete": False, "text": f"Validation for {table['source']}\n  result      could not "
+                                                       f"be made: {str(exc)[:500]}"})
+    for report in reports:
+        print(report["text"])
+    return 0 if all(report["complete"] for report in reports) else 1
 
 
 def main(argv=None) -> int:
@@ -120,6 +143,8 @@ def main(argv=None) -> int:
         return selftest(migrator, tables, args.run_id, args.selftest_doc_mb)
     if args.mode == "signoff":
         return signoff(migrator, tables)
+    if args.mode == "validate":
+        return validate(migrator, tables, args.run_id)
     common = {"dry_run": args.dry_run or args.mode == "plan", "takeover": args.takeover}
     if args.mode == "tail":
         common["append"] = True

@@ -503,6 +503,36 @@ class FederatedTableMigrator:
 
         return checks.signoff(self, source, key, **options)
 
+    def validate(self, target: str, run_id: str, **options: Any) -> dict:
+        """Check what the documents of a published run ARE: every stored payload
+        is hashed again, unpacked as a stream (zip, gzip or plain, told from the
+        bytes), parsed as XML and, with `xsd`, validated against its schema.
+
+        The load proves the copy is exact; this proves the content is sound.
+        It reads the Delta copy only: nothing is asked of the source.
+
+        xsd              None (well-formed only), the path of one XSD, or a
+                         mapping {root element name or '*': path}. Put the
+                         files where the workers can read them (a volume)
+        xml_encoding     override the encoding the documents declare, for
+                         documents whose declaration is wrong ('UTF-16LE')
+        max_unpacked_mb  a document that unpacks to more is TOO_LARGE (4096)
+        ranges           validate at most this many ranges now (a first look)
+        transport        how documents reach the Python workers: 'arrow'
+                         (batches sized from the largest document) or 'rows'
+                         (needs neither pyarrow nor pandas). None tries Arrow
+                         and falls back to rows where the cluster cannot run it
+
+        Resumable: a range that was validated is skipped, so start it again
+        after a stop. One row per document goes to fm_xml, one per range to
+        fm_xml_ranges, both in the control schema. Returns counts per status,
+        the first findings and a text; `ok` is True when every range is done
+        and every document passed. See validation.run.
+        """
+        from . import validation
+
+        return validation.run(self, target, run_id, **options)
+
     def selftest(self, source: Optional[str] = None, key: Optional[str] = None, **options: Any) -> dict:
         """Prove on this compute what the local tests cannot: Delta, the rename
         between schemas, idempotent writes, large documents, cancellation and,

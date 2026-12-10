@@ -134,7 +134,7 @@ def spot_check(m: Any, source: str, key: str, *, target: Optional[str] = None, p
 
 def signoff(m: Any, source: str, key: str, *, target: Optional[str] = None, source_bytes: Optional[str] = None,
             payload: Optional[str] = None, source_hash: Optional[str] = None, change_marker: Optional[str] = None,
-            snapshot: Optional[str] = None, sample: int = 200) -> dict:
+            snapshot: Optional[str] = None, sample: int = 200, require_valid: bool = False) -> dict:
     """The evidence for a cutover decision, in one place.
 
     Gathers what every published run recorded for the target (rows, bytes,
@@ -142,6 +142,12 @@ def signoff(m: Any, source: str, key: str, *, target: Optional[str] = None, sour
     compare() finds between source and copy NOW, and a spot check of the
     columns the hash does not cover. `ready` is True only when there is a
     published run, nothing differs, nothing is held and the spot check agrees.
+
+    What validate() found is part of the report. It decides the verdict only
+    with `require_valid`: then every published run must be validated to its
+    last range and every document must have passed. Without it a broken
+    document is reported and the copy is still READY, because the copy is
+    exact: the document was broken in the source.
 
     Cost on SQL Server: one narrow pass (key, length and, with `change_marker`,
     the marker) plus the spot check's rows by key. No payload is read.
@@ -176,9 +182,17 @@ def signoff(m: Any, source: str, key: str, *, target: Optional[str] = None, sour
     spot = spot_check(m, source, key, target=target, payload=payload, source_hash=source_hash, snapshot=snapshot,
                       sample=sample) if sample else None
 
+    from . import validation
+
+    validated = validation.summary(m, target, published)
     reasons = []
     if not published:
         reasons.append(f"no published run of {target} is in {m.log_table}")
+    if require_valid and not (validated and validated["ok"]):
+        if not validated or not validated["complete"]:
+            reasons.append("the documents are not validated to the last range of every published run (validate())")
+        else:
+            reasons.append(f"validation has findings: {validated['counts']}")
     differing = {kind: differences[kind] for kind in DIFFERENCES if differences.get(kind)}
     if differing:
         reasons.append("source and copy differ: " + ", ".join(f"{n:,} {kind}" for kind, n in differing.items()))
@@ -194,7 +208,7 @@ def signoff(m: Any, source: str, key: str, *, target: Optional[str] = None, sour
     report = {
         "target": target, "source": source, "ready": not reasons, "reasons": reasons, "note": reasons_note,
         "generated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
-        "runs": runs, "quarantined": held, "compare": differences, "spot_check": spot,
+        "runs": runs, "quarantined": held, "compare": differences, "spot_check": spot, "validation": validated,
     }
     report["text"] = _signoff_text(report)
     if m.report_dir:
@@ -220,6 +234,14 @@ def _signoff_text(report: dict) -> str:
         lines.append(f"  spot check  {spot['identical']:,} of {spot['sampled']:,} sampled rows identical in "
                      f"{len(spot['columns'])} column(s)" + (f"; differing: {', '.join(spot['differing'])}" if spot["differing"] else ""))
     lines.append(f"  quarantine  {report['quarantined']:,} document(s) held")
+    validated = report.get("validation")
+    if not validated:
+        lines.append("  validation  not run (validate() checks the documents as archives, as XML and against an XSD)")
+    else:
+        done = sum(run["validated"] for run in validated["runs"].values())
+        planned = sum(run["ranges"] for run in validated["runs"].values())
+        lines.append(f"  validation  {validated['documents']:,} document(s) in {done:,} of {planned:,} range(s): "
+                     f"{validated['counts']}")
     for run in report["runs"]:
         lines.append(f"  run         {run['run_id']}: {run.get('rows') or 0:,} rows, {run.get('bytes') or 0:,} bytes, "
                      f"read ratio {run.get('read_ratio')}, {run.get('at')}")

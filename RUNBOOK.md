@@ -116,6 +116,22 @@ Then look at one known row by hand, especially its date-time columns: the
 spot check cannot see a wrong type mapping, because both sides come through
 the same one.
 
+### Step 5b. Validate the documents of the test table
+
+Put your XSD on a volume and name it on the table in `conf/tables.json`
+(`"xsd": "/Volumes/<catalog>/<schema>/<volume>/doc.xsd"`; leave it out to
+check well-formedness only). Run the load job with `mode=validate` and the
+run id of step 3.
+
+Must be true: `ranges N of N validated`, and the counts make sense for your
+data. Look at the first findings it prints: a status that hits every document
+is a setting, not the data. `UNKNOWN_FORMAT` everywhere means the payload is
+packed in a way this version does not read; `MALFORMED` everywhere with an
+encoding error means the documents declare one encoding and are stored in
+another (set `"xml_encoding"`); `INVALID` everywhere means the XSD is not the
+one these documents were written against. Query 11 in `sql/monitoring.sql`
+lists findings by kind.
+
 ### Step 6. The large table
 
 Only now. Use the `prod` target (`--var migration_sp_app_id=<application id>`),
@@ -160,18 +176,24 @@ What a status asks of you:
    `after_publish` runs again after every tail load that adds rows, so its
    statements must be repeatable (the shipped config drops the primary key
    constraint before adding it for that reason).
-3. Sign-off: run the checks job with `mode=signoff`. Set `"change_marker"` on
+3. Validation, if the cutover depends on it: run the load job with
+   `mode=validate` once for the run id of the initial load and once for each
+   tail load's run id. It resumes, so it can also run during the days before
+   the cutover and only finish the tail now. Set `"require_valid": true` on
+   the table to make the sign-off wait for it.
+4. Sign-off: run the checks job with `mode=signoff`. Set `"change_marker"` on
    the table in `conf/tables.json` if the view has one.
-4. Must be true: `verdict READY`. Keep the report: with `report_dir` set it is
+5. Must be true: `verdict READY`. Keep the report: with `report_dir` set it is
    a file; otherwise copy it from the job log into your change record,
    together with the Merkle root.
-5. Switch readers to the Delta table.
-6. Afterwards: `VACUUM` the table once, `OPTIMIZE main.migration.fm_log`, and
+6. Switch readers to the Delta table.
+7. Afterwards: `VACUUM` the table once, `OPTIMIZE main.migration.fm_log`, and
    drop what abandoned test runs left (`m.cleanup(source, run_id=...)`).
 
 If the sign-off says NOT READY, it names the reason: rows that differ (run
-another tail load, or repair), documents held in quarantine, or columns that
-differ in the spot check.
+another tail load, or repair), documents held in quarantine, columns that
+differ in the spot check, or, with `require_valid`, documents that are not
+validated yet or have findings.
 
 ## 4. Proving a document later
 

@@ -32,7 +32,9 @@ resources:
         enabled: true
 
       parameters:
-        # What a run does here: migrate | plan | tail (jobs/run_migration.py).
+        # What a run does here: migrate | plan | tail | validate (jobs/run_migration.py).
+        # validate checks every stored document as an archive, as XML and against
+        # its XSD, on the Delta copy only; it resumes, so a retry is cheap.
         # The self-test and the sign-off have a job of their own below, because
         # this task is retried and a check must not be: a failed check is an
         # answer, and a repeated sign-off is another pass over SQL Server.
@@ -83,6 +85,12 @@ resources:
             custom_tags:
               workload: sqlserver-migration
 
+      # mode=validate runs Python on the workers and needs the package lxml
+      # there. Databricks Runtime ships it. If the self-test's line "document
+      # validation" says otherwise, add to the task below:
+      #   libraries:
+      #     - pypi:
+      #         package: lxml
       tasks:
         - task_key: migrate
           job_cluster_key: migration

@@ -117,3 +117,22 @@ SELECT run_id, tbl, last_event, last_heard,
        timestampdiff(MINUTE, last_heard, current_timestamp()) AS minutes_silent
 FROM runs
 WHERE started > 0 AND published = 0 AND timestampdiff(MINUTE, last_heard, current_timestamp()) >= 10;
+
+-- 10) Validation (mode=validate): how far each pass is and what it found. `xsd`
+--     is the id of a pass's rules; a new XSD is a new pass with a new id.
+SELECT run_id, tbl, xsd, COUNT(*) AS ranges_validated, SUM(rows) AS documents, SUM(findings) AS findings,
+       COUNT_IF(rows <> expected) AS ranges_changed_since_verified, ROUND(SUM(secs) / 60, 1) AS minutes,
+       MAX(ts) AS last_range
+FROM main.migration.fm_xml_ranges
+WHERE run_id = 'initial-load-1'
+GROUP BY run_id, tbl, xsd
+ORDER BY last_range DESC;
+
+-- 11) Validation findings: documents that are not VALID (or WELL_FORMED when
+--     no XSD was given), by kind, with one example each. Join fm_xml to the
+--     table on its key (k is the key as text) to parse only what passed.
+SELECT tbl, xsd, status, COUNT(*) AS documents, MIN(k) AS example_key, any_value(error) AS example_error
+FROM main.migration.fm_xml
+WHERE run_id = 'initial-load-1' AND status NOT IN ('VALID', 'WELL_FORMED')
+GROUP BY tbl, xsd, status
+ORDER BY documents DESC;

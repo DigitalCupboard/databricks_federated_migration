@@ -231,6 +231,16 @@ def run(m: Any, *, source: Optional[str] = None, key: Optional[str] = None, snap
     # ------------------------------------------------------------------ source
     found: dict = {}
 
+    def documents() -> str:
+        """validate() runs Python on the workers and needs lxml there."""
+        from . import validation
+
+        try:
+            transport, workers = validation.probe(m, validation._checker(None, None, None))
+        except Exception as exc:  # noqa: BLE001 - the load itself does not need it
+            raise Warn(f"validate() cannot run here yet: {str(exc)[:400]}") from exc
+        return f"the workers check documents with {workers}; they receive them as {transport}"
+
     def schema() -> str:
         fields = m.spark.table(qn(source)).schema.fields  # catalog metadata only; reads no rows
         types = {f.name.lower(): (f.name, f.dataType.simpleString()) for f in fields}
@@ -295,7 +305,8 @@ def run(m: Any, *, source: Optional[str] = None, key: Optional[str] = None, snap
                                  ("write options", write_options), ("delete by key", delete),
                                  ("rename into the target schema", rename), ("table properties", properties),
                                  ("merkle tree", tree), ("overlapping writes", overlap),
-                                 ("cancel a hung read", cancel), ("large documents", large)):
+                                 ("cancel a hung read", cancel), ("large documents", large),
+                                 ("document validation", documents)):
                 check(name, action)
         if source and key:
             source = ".".join(parts(source, 3))
