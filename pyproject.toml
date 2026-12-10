@@ -14,7 +14,7 @@ dependencies = []
 
 [project.optional-dependencies]
 # What the local tests need (and Java 17 or later).
-test = ["pyspark>=3.5,<4.1", "pytest>=8", "pyyaml>=6", "lxml>=5", "pyarrow>=11", "pandas>=1.5"]
+test = ["pyspark>=3.5,<4.3", "pytest>=8", "pyyaml>=6", "lxml>=5", "pyarrow>=11", "pandas>=1.5"]
 
 [tool.setuptools]
 packages = ["federated_migrator"]
