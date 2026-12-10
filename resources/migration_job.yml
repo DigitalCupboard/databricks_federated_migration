@@ -32,6 +32,12 @@ resources:
         enabled: true
 
       parameters:
+        # What a run does here: migrate | plan | tail (jobs/run_migration.py).
+        # The self-test and the sign-off have a job of their own below, because
+        # this task is retried and a check must not be: a failed check is an
+        # answer, and a repeated sign-off is another pass over SQL Server.
+        - name: mode
+          default: migrate
         - name: run_id
           default: ${var.load_name}
         - name: config_path
@@ -40,8 +46,14 @@ resources:
           default: ${var.target_schema}
         - name: control_schema
           default: ${var.control_catalog}.${resources.schemas.control_schema.name}
+        - name: report_dir
+          default: ${var.report_dir}
+        - name: selftest_doc_mb
+          default: ${var.selftest_doc_mb}
 
-      job_clusters:
+      # Anchored: the checks job below runs on exactly this cluster definition,
+      # so what the self-test proves is what the load will run on.
+      job_clusters: &migration_clusters
         - job_cluster_key: migration
           new_cluster:
             # The fetchSize read option needs Databricks Runtime 16.1 or above.
@@ -60,6 +72,14 @@ resources:
               # Timestamp keys and SQL Server date-times need a zone without
               # daylight saving; the migrator refuses timestamp keys otherwise.
               spark.sql.session.timeZone: UTC
+              # Large documents. Parquet looks at the size of a page and of a row
+              # group only after 100 rows by default; a hundred large documents
+              # are then one page of several gigabytes, more than a writer or a
+              # reader can hold. Checked from the first row, row groups stay near
+              # 128 MB. The migrator sets the same for its session; here it also
+              # holds for anything else that writes on this cluster.
+              spark.hadoop.parquet.page.size.row.check.min: "1"
+              spark.hadoop.parquet.block.size.row.check.min: "1"
             custom_tags:
               workload: sqlserver-migration
 
@@ -67,9 +87,11 @@ resources:
         - task_key: migrate
           job_cluster_key: migration
           description: All tables in the config, one after another, under one run id
-          spark_python_task:
+          spark_python_task: &entry_point
             python_file: ../jobs/run_migration.py
             parameters:
+              - --mode
+              - "{{job.parameters.mode}}"
               - --config
               - "{{job.parameters.config_path}}"
               - --run-id
@@ -78,6 +100,10 @@ resources:
               - "{{job.parameters.target_schema}}"
               - --control-schema
               - "{{job.parameters.control_schema}}"
+              - --report-dir
+              - "{{job.parameters.report_dir}}"
+              - --selftest-doc-mb
+              - "{{job.parameters.selftest_doc_mb}}"
           # A retry resumes and is cheap for SQL Server: verified ranges are
           # skipped, a blocked range is not read again, and documents that
           # failed verification are fetched by key. The interval is longer than
@@ -96,4 +122,43 @@ resources:
         on_failure:
           - ${var.notify}
         on_duration_warning_threshold_exceeded:
+          - ${var.notify}
+
+    # Self-test and sign-off. Same entry point, same cluster, NO retries.
+    #   mode=selftest  before the first load, and again after any runtime change
+    #   mode=signoff   at cutover, after the last tail load
+    migration_checks:
+      name: SQL Server to bronze (checks)
+      description: >-
+        Self-test of the compute and the foreign catalog, and the sign-off
+        report at cutover. Reads no payload from SQL Server. Never retried.
+      max_concurrent_runs: 1
+
+      parameters:
+        - name: mode
+          default: selftest
+        - name: run_id
+          default: ${var.load_name}
+        - name: config_path
+          default: ${workspace.file_path}/conf/tables.json
+        - name: target_schema
+          default: ${var.target_schema}
+        - name: control_schema
+          default: ${var.control_catalog}.${resources.schemas.control_schema.name}
+        - name: report_dir
+          default: ${var.report_dir}
+        - name: selftest_doc_mb
+          default: ${var.selftest_doc_mb}
+
+      job_clusters: *migration_clusters
+
+      tasks:
+        - task_key: check
+          job_cluster_key: migration
+          description: The self-test or the sign-off for every table in the config
+          spark_python_task: *entry_point
+          max_retries: 0
+
+      email_notifications:
+        on_failure:
           - ${var.notify}

@@ -6,12 +6,7 @@
     "drift": "fail",
     "on_bad": "fail",
     "max_doc_mb": 1024,
-    "after_publish": [
-      "ALTER TABLE {table} ALTER COLUMN id SET NOT NULL",
-      "ALTER TABLE {table} ADD CONSTRAINT docs_pk PRIMARY KEY (id)",
-      "COMMENT ON TABLE {table} IS 'Documents migrated from SQL Server dbo.docs; every payload verified against the source SHA-256'",
-      "ANALYZE TABLE {table} COMPUTE STATISTICS FOR COLUMNS id, created_at"
-    ]
+    "compression": "uncompressed"
   },
   "tables": [
     {
@@ -20,7 +15,14 @@
       "key": "id",
       "payload": "payload",
       "source_hash": "sha256_src",
-      "source_bytes": "bytes_src"
+      "source_bytes": "bytes_src",
+      "after_publish": [
+        "ALTER TABLE {table} ALTER COLUMN id SET NOT NULL",
+        "ALTER TABLE {table} DROP CONSTRAINT IF EXISTS docs_pk",
+        "ALTER TABLE {table} ADD CONSTRAINT docs_pk PRIMARY KEY (id)",
+        "COMMENT ON TABLE {table} IS 'Documents migrated from SQL Server dbo.docs; every payload verified against the source SHA-256'",
+        "ANALYZE TABLE {table} COMPUTE STATISTICS FOR COLUMNS id, created_at"
+      ]
     }
   ]
 }

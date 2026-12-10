@@ -1,7 +1,20 @@
 #!/usr/bin/env python3
-"""Job entry point: migrate every table in a config file under one run id.
+"""Job entry point: one config file, one run id, five things it can do.
 
-    python jobs/run_migration.py --config conf/tables.prod.json --run-id docs-2026-12
+    python jobs/run_migration.py --config conf/tables.json --run-id docs-2026-12 --mode migrate
+
+  --mode selftest   prove this compute first: Delta, rename, idempotent writes,
+                    large documents, cancellation, and for every table in the
+                    config the federation hint and the key predicate. Reads no
+                    payload from SQL Server. Run it before the first load.
+                    In the bundle, selftest and signoff belong to the checks
+                    job, which is never retried
+  --mode plan       one narrow pass per table, no payload (same as --dry-run)
+  --mode migrate    copy, verify, repair, publish (the default)
+  --mode tail       add the rows above each target's largest key (append=True);
+                    use a NEW run id for every tail load
+  --mode signoff    after the last tail load: compare source and copy, spot-check
+                    the other columns, print the sign-off report. One narrow pass
 
 The run id is the handle of the load, not of the job run. Start the job again
 with the same run id and it resumes: verified ranges are skipped, published
@@ -9,9 +22,10 @@ tables are left alone, and nothing that already arrived is read from SQL
 Server again. Change the run id only to start a load from scratch.
 
 Exit code
-  0  every table is PUBLISHED (PLANNED with --dry-run, VERIFIED when a table
-     sets "publish": false)
-  1  anything else. A retry is cheap: it reads only what is still missing.
+  0  migrate: every table is PUBLISHED (PLANNED for plan, VERIFIED when a table
+     sets "publish": false); tail: the same, or EMPTY when nothing new was
+     found; selftest: no check failed; signoff: every table READY
+  1  anything else. A retry of migrate is cheap: it reads only what is missing.
 """
 
 from __future__ import annotations
@@ -26,6 +40,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from federated_migrator import FederatedTableMigrator  # noqa: E402
 
+MODES = ("migrate", "plan", "selftest", "tail", "signoff")
+NOT_FOR_MIGRATE = ("change_marker",)  # keys of a table entry that only signoff reads
+
 
 def selected(tables: list, wanted: str | None) -> list:
     """Tables whose source is `wanted`: the full name, or exactly its last part."""
@@ -35,13 +52,48 @@ def selected(tables: list, wanted: str | None) -> list:
     return [t for t in tables if t["source"].lower() == name or t["source"].lower().split(".")[-1].strip("`") == name]
 
 
+def for_migrate(table: dict) -> dict:
+    return {name: value for name, value in table.items() if name not in NOT_FOR_MIGRATE}
+
+
+def selftest(migrator: FederatedTableMigrator, tables: list, run_id: str, doc_mb: int) -> int:
+    results = []
+    for i, table in enumerate(tables):  # the platform once, the source of every table
+        # Recorded under a run id of its own, so that queries on the load's run id never see it.
+        results.append(migrator.selftest(table["source"], table["key"], snapshot=table.get("snapshot"),
+                                         platform=i == 0, doc_mb=doc_mb, run_id=f"selftest-{run_id}"))
+    for result in results:
+        print(result["text"])
+    return 0 if all(result["ok"] for result in results) else 1
+
+
+def signoff(migrator: FederatedTableMigrator, tables: list) -> int:
+    reports = []
+    for table in tables:
+        options = {name: table.get(name) for name in ("target", "source_bytes", "payload", "source_hash", "snapshot",
+                                                      "change_marker")}
+        try:
+            reports.append(migrator.signoff(table["source"], table["key"], **options))
+        except Exception as exc:  # e.g. the target does not exist: that is a verdict, and the next table still gets one
+            logging.getLogger("federated_migrator").error("sign-off of %s failed: %s", table["source"], exc)
+            reports.append({"ready": False, "text": f"Sign-off for {table['source']}\n  verdict     NOT READY\n"
+                                                    f"  because     the sign-off could not be made: {str(exc)[:500]}"})
+    for report in reports:
+        print(report["text"])
+    return 0 if all(report["ready"] for report in reports) else 1
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Federated SQL Server -> Delta migration, verified on Databricks")
     parser.add_argument("--config", required=True, help='JSON: {"migrator": {...}, "tables": [{...}]}')
     parser.add_argument("--run-id", required=True, help="stable name of this load; reuse it to resume")
+    parser.add_argument("--mode", choices=MODES, default="migrate", help="what to do; see the top of this file")
     parser.add_argument("--table", help="only this source table: its full name, or exactly its last part")
     parser.add_argument("--target-schema", help="catalog.schema that receives the tables; overrides the config")
     parser.add_argument("--control-schema", help="catalog.schema of the log and manifests; overrides the config")
+    parser.add_argument("--report-dir", help="folder that receives the final reports as files; overrides the config")
+    parser.add_argument("--selftest-doc-mb", type=int, default=64,
+                        help="size of the documents the self-test writes and reads back; set it to your largest document")
     parser.add_argument("--dry-run", action="store_true", help="plan only: one narrow pass, no payload is read")
     parser.add_argument("--takeover", action="store_true", help="continue a run another session still appears to hold")
     args = parser.parse_args(argv)
@@ -57,15 +109,25 @@ def main(argv=None) -> int:
         settings["target_schema"] = args.target_schema
     if args.control_schema:
         settings["control_schema"] = args.control_schema
+    if args.report_dir and args.report_dir.strip().lower() not in ("none", "-"):  # "none" is the bundle's way to say: no files
+        settings["report_dir"] = args.report_dir
 
     if not settings.get("target_schema"):
         raise SystemExit("no target schema: pass --target-schema catalog.schema or set migrator.target_schema in the config")
 
     migrator = FederatedTableMigrator(**settings)
-    results = migrator.migrate_all(tables, run_id=args.run_id, dry_run=args.dry_run, takeover=args.takeover)
+    if args.mode == "selftest":
+        return selftest(migrator, tables, args.run_id, args.selftest_doc_mb)
+    if args.mode == "signoff":
+        return signoff(migrator, tables)
+    common = {"dry_run": args.dry_run or args.mode == "plan", "takeover": args.takeover}
+    if args.mode == "tail":
+        common["append"] = True
+    results = migrator.migrate_all([for_migrate(t) for t in tables], run_id=args.run_id, **common)
     for result in results:
         print(result.summary())
-    return 0 if all(r.ok for r in results) else 1
+    # A tail load that finds nothing above the target's largest key is a good answer, not a failure.
+    return 0 if all(r.ok or (args.mode == "tail" and r.status == "EMPTY") for r in results) else 1
 
 
 if __name__ == "__main__":

@@ -27,8 +27,10 @@ variables:
   control_schema_name:
     default: migration
   migration_sp_app_id:
+    # No default on purpose: `bundle validate -t prod` fails until it is given
+    # (--var, BUNDLE_VAR_migration_sp_app_id, or variable-overrides.json).
+    # The dev target sets a placeholder because it never uses the value.
     description: Application ID (UUID, not the display name) of the migration service principal
-    default: 00000000-0000-0000-0000-000000000000
   run_as_principal:
     description: Identity the single-user job cluster runs as
     default: ${workspace.current_user.userName}
@@ -43,6 +45,15 @@ variables:
   load_name:
     description: Run id of the load. A new job run with the same value RESUMES it; change it to start over
     default: initial-load-1
+  report_dir:
+    description: >-
+      Folder that receives the final report of every published run and every sign-off as a JSON file,
+      for example a Unity Catalog volume (/Volumes/<catalog>/<schema>/<volume>/fm). "none": no files.
+      Choose a place the migration identity cannot rewrite afterwards (storage with an immutability policy)
+    default: none
+  selftest_doc_mb:
+    description: Size in MB of the documents the self-test writes and reads back. Set it to your largest document
+    default: "64"
 
 targets:
   dev:
@@ -59,6 +70,7 @@ targets:
     variables:
       workers: 2
       load_name: dev-load-1
+      migration_sp_app_id: not-used-in-dev
       # Dev must never write where prod reads. Point these at a development
       # catalog before the first dev deploy. In development mode the bundle
       # also prefixes the control schema's name; the job receives the real
@@ -68,6 +80,18 @@ targets:
 
   prod:
     mode: production
+    workspace:
+      # host: https://adb-<workspace-id>.<n>.azuredatabricks.net   # set it, so prod cannot be deployed to another workspace by accident
+      # One copy of the deployed files, at a path that is written down. If several
+      # people deploy prod, move this to a folder only they can write to.
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
+    # The job runs as the service principal, so that principal has to see the job
+    # and read the deployed files. Add your operations group here as well, e.g.
+    #   - group_name: data-platform-ops
+    #     level: CAN_MANAGE
+    permissions:
+      - service_principal_name: ${var.migration_sp_app_id}
+        level: CAN_VIEW
     run_as:
       # Application ID UUID, never the display name. The SP must itself hold
       # every grant the job uses: see sql/grants.sql.

@@ -1,0 +1,12 @@
+# Narrow on purpose: the test dependencies and the CI actions. What actually
+# breaks a tool like this (runtime versions, the bundle engine, federation
+# behaviour) arrives through Databricks release notes, not through packages:
+# see "Keeping it working" in RUNBOOK.md.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }

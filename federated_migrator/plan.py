@@ -45,22 +45,36 @@ class Batch:
 
 
 def scan_source(migrator: Any, *, source: str, key: str, bytes_col: Optional[str],
-                snapshot: Optional[str], raw: str, hint: str = "") -> int:
-    """The one narrow pass: (key, payload length) of every row, landed locally."""
+                snapshot: Optional[str], raw: str, hint: str = "", marker_col: Optional[str] = None) -> int:
+    """The one narrow pass: (key, payload length) of every row, landed locally.
+    With `marker_col` (compare() only) the row's change marker comes along as m."""
     spark = migrator.spark
     length = f"CAST({qi(bytes_col)} AS BIGINT)" if bytes_col else "CAST(NULL AS BIGINT)"
+    marker = f", {qi(marker_col)} AS m" if marker_col else ""
     where = f" WHERE {snapshot}" if snapshot else ""
     migrator._drop(raw)
-    migrator._append(spark.sql(f"/* fm:plan */ SELECT {qi(key)} AS k, {length} AS b FROM {qn(source)}{hint}{where}"), raw)
+    migrator._append(spark.sql(f"/* fm:plan */ SELECT {qi(key)} AS k, {length} AS b{marker} FROM {qn(source)}{hint}{where}"), raw)
     return int(spark.sql(f"SELECT COUNT(*) FROM {qn(raw)}").collect()[0][0])
 
 
+def row_weight(target: int, max_rows: Optional[int]) -> int:
+    """Bytes charged per row when ranges are cut by bytes. Never below
+    MIN_ROW_WEIGHT, and high enough that a range of `target` bytes cannot hold
+    more than `max_rows` rows: with 4 GiB ranges and trees of 1,048,576 leaves
+    that is 4,096 bytes, so a table of small documents is cut by rows in
+    effect and every range still gets its Merkle tree."""
+    if not max_rows:
+        return MIN_ROW_WEIGHT
+    return max(MIN_ROW_WEIGHT, -(-int(target) // int(max_rows)))
+
+
 def cut_manifest(migrator: Any, *, raw: str, manifest: str, key: str, key_type: str,
-                 by_bytes: bool, target: int) -> tuple[list[Batch], dict]:
+                 by_bytes: bool, target: int, max_rows: Optional[int] = None) -> tuple[list[Batch], dict]:
     """Cut the landed keys into consecutive ranges of about `target` bytes (or
     rows) and write the manifest: one row per source row with its key, length
     and range number. Rows that share a key value always land in the same
-    range. Reads nothing from the source.
+    range. With `max_rows`, no range holds more rows than that (rows that
+    share one key value excepted). Reads nothing from the source.
 
     The rows are range-partitioned first so that no single sort has to hold the
     whole table; the partition number is stored because range partitioning
@@ -77,7 +91,9 @@ def cut_manifest(migrator: Any, *, raw: str, manifest: str, key: str, key_type: 
     migrator._append(spark.table(qn(raw)).repartitionByRange(n_parts, "k")
                      .select("k", "b", F.spark_partition_id().alias("pid")), ranged)
 
-    weight = f"GREATEST(COALESCE(b, 0), {MIN_ROW_WEIGHT})" if by_bytes else "1"
+    if not by_bytes and max_rows:
+        target = min(int(target), int(max_rows))
+    weight = f"GREATEST(COALESCE(b, 0), {row_weight(target, max_rows)})" if by_bytes else "1"
     totals = spark.sql(
         f"SELECT pid, SUM({weight}) AS w FROM {qn(ranged)} WHERE k IS NOT NULL GROUP BY pid ORDER BY MIN(k)"
     ).collect()

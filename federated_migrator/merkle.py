@@ -98,20 +98,41 @@ def climb(node: bytes, steps: Sequence) -> bytes:
     return node
 
 
-def verify_proof(proof: dict) -> bool:
-    """Check a proof made by FederatedTableMigrator.prove() with nothing but
-    SHA-256: the document's key and payload hash lead to the table root."""
+def proof_root(proof: dict) -> Optional[str]:
+    """The table root a proof leads to, as hex; None when the proof does not
+    hold together (its key, payload hash, paths and counts contradict each
+    other). This says nothing yet about any table: see verify_proof()."""
     try:
         content = bytes.fromhex(proof["content"]) if proof.get("content") else None
         leaf = leaf_hash(proof["key"], content)
         if leaf.hex() != proof["leaf"].lower():
-            return False
+            return None
         in_range = sealed(int(proof["range_rows"]), climb(leaf, proof["range_path"]))
         if in_range.hex() != proof["range_root"].lower():
-            return False
-        return sealed(int(proof["ranges"]), climb(in_range, proof["table_path"])).hex() == proof["table_root"].lower()
-    except (KeyError, ValueError, TypeError):
-        return False
+            return None
+        root = sealed(int(proof["ranges"]), climb(in_range, proof["table_path"])).hex()
+        return root if root == proof["table_root"].lower() else None
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def verify_proof(proof: dict, root: str) -> bool:
+    """Check a proof made by FederatedTableMigrator.prove() with nothing but
+    SHA-256: the document's key and payload hash lead to `root`.
+
+    `root` is the table root YOU hold: the value recorded when the run was
+    published (result.merkle_root, the REPORT event, the sign-off report). It
+    is required, and it must not be taken from the proof. A proof carries its
+    own root, so anyone can build one that holds together for a document that
+    was never in the table; only the comparison with a root from elsewhere
+    ties it to the table.
+    """
+    if isinstance(root, (bytes, bytearray)):
+        root = bytes(root).hex()
+    if not isinstance(root, str) or not root.strip():
+        raise TypeError("verify_proof needs the table root you trust (hex), from the run's report, not from the proof")
+    found = proof_root(proof) if isinstance(proof, dict) else None
+    return found is not None and found == root.strip().lower()
 
 
 # ------------------------------------------------------------------- the sums

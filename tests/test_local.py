@@ -616,11 +616,31 @@ def test_merkle_root_is_reproducible_and_proves_single_documents():
     before = len(tap.statements)
     proof = m.prove(target, rid, 137)
     doc = next(r for r in rows if r[0] == 137)
-    assert verify_proof(proof) and proof["table_root"] == expected and proof["key"] == "137"
+    assert verify_proof(proof, result.merkle_root) and proof["table_root"] == expected and proof["key"] == "137"
     assert bytes.fromhex(proof["content"]) == doc[3] and len(proof["range_path"]) <= 7 and len(proof["table_path"]) <= 4
     assert not [q for q in tap.statements[before:] if f"FROM {qn(source)}" in q or "payload" in q], "a proof reads keys and hashes only"
-    assert not verify_proof({**proof, "content": hashlib.sha256(b"another document").hexdigest()})
-    assert not verify_proof({**proof, "key": "138"}) and not verify_proof({**proof, "range_rows": proof["range_rows"] + 1})
+    root = result.merkle_root
+    assert verify_proof(proof, bytes.fromhex(root)) and verify_proof(proof, root.upper() + " "), "the root as bytes, or as text"
+    assert not verify_proof({**proof, "content": hashlib.sha256(b"another document").hexdigest()}, root)
+    assert not verify_proof({**proof, "key": "138"}, root)
+    assert not verify_proof({**proof, "range_rows": proof["range_rows"] + 1}, root)
+
+    # A proof carries its own root. One built by someone who never saw the table holds
+    # together, and must still fail against the root this run recorded.
+    fake_hash = hashlib.sha256(b"a document that was never in the table").digest()
+    fake_leaf = merkle.leaf_hash("999999", fake_hash)
+    fake_range = merkle.sealed(1, merkle.top([fake_leaf]))
+    forged = {"key": "999999", "content": fake_hash.hex(), "leaf": fake_leaf.hex(), "range_rows": 1, "range_path": [],
+              "range_root": fake_range.hex(), "ranges": 1, "table_path": [], "table_root": merkle.table_root([fake_range]).hex()}
+    assert merkle.proof_root(forged) == forged["table_root"], "the forged proof must hold together for this test to mean anything"
+    assert not verify_proof(forged, root), "a self-made proof was accepted"
+    assert not verify_proof({**proof, "table_root": forged["table_root"]}, root)
+    for missing in (None, "", b""):
+        try:
+            verify_proof(proof, missing)
+            raise AssertionError("a proof was checked without a root to check it against")
+        except TypeError:
+            pass
     try:
         m.prove(target, rid, 123456)
         raise AssertionError("a document that is not in the table was proven")
@@ -941,7 +961,7 @@ def test_jdbc_source_gets_the_key_range_and_refuses_a_source_that_would_be_scann
 
     read = next(q for q in tap.sent("fed.dbo.docs", "range") if ">=" in q)
     scan = physical(read)
-    scan = scan[scan.index("Scan JDBC"):]
+    scan = scan[max(scan.find("Scan JDBC"), scan.find("JDBCScan")):]  # the node's name on Spark 4, and on Spark 3.5
     assert "PushedFilters: [id IS NOT NULL, id >= " in scan and "id < " in scan, scan
     narrow = physical(tap.sent("fed.dbo.docs", "plan")[0])
     assert "payload" not in narrow and "sha256_src" not in narrow, narrow
@@ -1221,6 +1241,394 @@ def test_table_filter_of_the_job_matches_exactly():
     with open(os.path.join(os.path.dirname(path), "..", "conf", "tables.json"), encoding="utf-8") as handle:
         config = json.load(handle)
     assert config["tables"] and "target_schema" not in config["migrator"], "schemas come from the bundle target"
+
+
+# ------------------------------------------------------------- added in 0.5
+def test_small_documents_still_get_a_merkle_root():
+    """Ranges are cut by bytes. A table of small documents would put more rows
+    into a range than one tree takes, and the table would silently get no root."""
+    from federated_migrator.plan import row_weight
+
+    assert row_weight(4 * 1024**3, 1 << 20) == 4096 and row_weight(60_000, 1 << 20) == 1024 and row_weight(10**9, None) == 1024
+    rows = documents(n=400, outliers=0)
+    source = make_source("small_docs", rows)
+    limit = merkle.MAX_LEAVES
+    try:
+        merkle.MAX_LEAVES = 50  # a tree of 50 leaves stands in for one of 1,048,576
+        m, tap = migrator(batch_gb=1.0)  # by bytes alone, all 400 documents are one range
+        rid = run_id("small")
+        result = m.migrate(source, run_id=rid, **DOCS)
+        target = f"{TGT}.small_docs"
+        plan = events(rid, target, "PLAN")
+        assert result.status == "PUBLISHED" and len(plan) >= 8, result.summary()
+        assert max(e["exp_rows"] for e in plan) <= 50, "a range outgrew its tree"
+        assert sum(e["exp_rows"] for e in plan) == 400 and result.merkle_root, "every range must have a tree"
+        assert verify_proof(m.prove(target, rid, 123), result.merkle_root)
+        assert not [w for w in result.warnings if "Merkle" in w], result.warnings
+
+        # A range that is too large after all (planned by another version, or re-planned
+        # under drift='follow') is still verified and published, and the run says what is missing.
+        merkle.MAX_LEAVES = limit
+        loud, _ = migrator(batch_gb=1.0)
+        rid = run_id("small-late")
+        assert loud.migrate(source, run_id=rid, target=f"{TGT}.small_late", dry_run=True, **DOCS).status == "PLANNED"
+        assert len(events(rid, f"{TGT}.small_late", "PLAN")) == 1
+        merkle.MAX_LEAVES = 50
+        late = loud.migrate(source, run_id=rid, target=f"{TGT}.small_late", **DOCS)
+        assert late.status == "PUBLISHED" and late.merkle_root == "", late.summary()
+        assert any("no Merkle root was recorded" in w and "range(s) 0" in w for w in late.warnings), late.warnings
+    finally:
+        merkle.MAX_LEAVES = limit
+
+    wide, _ = migrator(batch_rows=5_000_000)  # without a length column the row count itself is capped
+    source = make_source("small_rows", [(i, f"n{i}") for i in range(300)], "id BIGINT, name STRING")
+    try:
+        merkle.MAX_LEAVES = 100
+        rid = run_id("small-rows")
+        assert wide.migrate(source, key="id", run_id=rid).status == "PUBLISHED"
+        assert [e["exp_rows"] for e in events(rid, f"{TGT}.small_rows", "PLAN")] == [100, 100, 100]
+    finally:
+        merkle.MAX_LEAVES = limit
+
+
+def test_large_documents_get_their_own_writer_and_reader_settings():
+    rows = documents(n=120, outliers=0)
+    source = make_source("sized_docs", rows)
+    m, tap = migrator()
+    largest = max(r[4] for r in rows)
+    m.READ_BATCH_BYTES = 4 * largest  # as if the largest document were a quarter of what a batch may hold
+    names = ["spark.sql.parquet.columnarReaderBatchSize", *m.WRITE_CHECKS]
+    before = [spark().conf.get(name, None) for name in names]
+    seen, verify = [], m._verify
+
+    def watching(job, batch):
+        seen.append([spark().conf.get(name, None) for name in names])
+        return verify(job, batch)
+
+    m._verify = watching
+    result = m.migrate(source, run_id=run_id("big"), **DOCS)
+    assert result.status == "PUBLISHED" and not result.warnings, result.summary()
+    assert seen and all(values == ["4", "1", "1"] for values in seen), seen[:2]
+    assert [spark().conf.get(name, None) for name in names] == before, "the session settings were not put back"
+
+    job = m._job(run_id("big-unit"), source, "id", "payload", "sha256_src", "bytes_src", None, None)
+    from federated_migrator import Batch
+
+    assert m._read_batch(job, [Batch(0, "x", 10, 100, "1", "9", None)]) == m.UNSIZED_READ_BATCH, "sizes unknown: stay small"
+    assert m._read_batch(job, [Batch(0, "x", 10, 100, "1", "9", 1)]) is None, "small documents: the reader is left alone"
+    plain = m._job(run_id("big-plain"), source, "id", None, None, None, None, None)
+    assert m._document_settings(plain, []) == {}, "a table without a payload needs none of this"
+
+
+def test_the_range_with_the_largest_document_is_copied_first_and_alone():
+    rows = documents(n=300, outliers=0)
+    huge = zipped_xml(250, 60_000, random.Random(1))  # about 39 KB, far above the fixture's other documents
+    i = next(n for n, r in enumerate(rows) if r[0] == 250)
+    rows[i] = (250, rows[i][1], huge, hashlib.sha256(huge).digest(), len(huge))
+    source = make_source("canary_docs", rows)
+    m, tap = migrator()
+    m.CANARY_BYTES = 30_000
+    rid = run_id("canary")
+    target = f"{TGT}.canary_docs"
+    assert m.migrate(source, run_id=rid, dry_run=True, **DOCS).status == "PLANNED"
+    plan = events(rid, target, "PLAN")
+    canary = max(plan, key=lambda e: e["exp_max"])
+    assert canary["exp_max"] == len(huge) and canary["seq"] > 0 and len(plan) > 3, [(e["seq"], e["exp_max"]) for e in plan]
+
+    m.fail_reads = {canary["seq"]: 99}  # as if this compute could not take the largest document
+    failed = m.migrate(source, run_id=rid, **DOCS)
+    assert failed.status == "INCOMPLETE" and "largest document" in failed.note, failed.summary()
+    assert "it failed (retry: RuntimeError: SQLServerException" in failed.note, "the note must carry the recorded error"
+    assert tap.payload_statements(source) == 0, "other ranges were read although the largest document cannot be taken"
+    assert {e["seq"] for e in events(rid, target, "FAILED")} == {canary["seq"]}
+    assert not events(rid, target, "VERIFIED")
+
+    m.fail_reads = {}
+    result = m.migrate(source, run_id=rid, **DOCS)
+    assert result.status == "PUBLISHED" and count(target) == len(rows), result.summary()
+    done = events(rid, target, "VERIFIED")
+    assert done[0]["seq"] == canary["seq"], "the range with the largest document must be verified before any other"
+    assert canary["predicate"] in tap.sent(source, "range")[0], "and read before any other"
+    assert tap.reads(source) == (1, len(plan)) and not tap.sent(source, "piece"), "every range read once, as a whole"
+
+    # When the SOURCE is down, the first range fails for that reason. The note must
+    # say so and must not send the operator looking for a fault in the document.
+    down, _ = migrator(max_attempts=6)
+    down.CANARY_BYTES, down.BREAKER, down.MAX_TRIPS = 30_000, 2, 1
+    rid = run_id("canary-down")
+    down.fail_reads = {canary["seq"]: 99}
+    stopped = down.migrate(source, run_id=rid, target=f"{TGT}.canary_down", **DOCS)
+    assert stopped.status == "INCOMPLETE" and "kept failing" in stopped.note, stopped.summary()
+    assert "largest document" in stopped.note and "it is not done" in stopped.note, stopped.note
+
+    quiet, tap2 = migrator()  # documents below the threshold: the order of the ranges is left alone
+    rid = run_id("canary-off")
+    assert quiet.migrate(source, run_id=rid, target=f"{TGT}.canary_off", **DOCS).status == "PUBLISHED"
+    assert tap2.reads(source) == (1, len(events(rid, f"{TGT}.canary_off", "PLAN")))
+
+
+def test_compare_finds_a_document_replaced_in_place_by_its_change_marker():
+    rows = documents(n=150, outliers=0)
+    source = make_source("marker_docs", rows)
+    m, tap = migrator()
+    assert m.migrate(source, run_id=run_id("marker"), **DOCS).status == "PUBLISHED"
+    i = next(n for n, r in enumerate(rows) if r[0] == 42)
+    changed = list(rows)
+    changed[i] = (42, rows[i][1] + dt.timedelta(days=1)) + rows[i][2:]  # touched on the source; same length
+    make_source("marker_docs", changed)
+
+    blind = m.compare(source, "id", source_bytes="bytes_src")
+    assert not any(blind[kind] for kind in ("missing_in_target", "gone_from_source", "count_differs", "size_changed")), blind
+    assert "changed_in_place" not in blind, "without a marker the report must not claim to have looked"
+    payload_reads = tap.payload_statements(source)
+    seen = m.compare(source, "id", source_bytes="bytes_src", change_marker="doc_date")
+    assert seen["changed_in_place"] == 1 and seen["samples"] == {"changed_in_place": ["42"]}, seen
+    assert seen["size_changed"] == 0 and tap.payload_statements(source) == payload_reads
+    try:
+        m.compare(source, "id", change_marker="modified_at")
+        raise AssertionError("a marker the copy does not carry was accepted")
+    except ConfigError as exc:
+        assert "modified_at" in str(exc)
+
+
+def test_spot_check_compares_the_other_columns_without_asking_for_a_payload():
+    rows = documents(n=120, outliers=0)
+    source = make_source("spot_docs", rows)
+    m, tap = migrator()
+    assert m.migrate(source, run_id=run_id("spot"), **DOCS).status == "PUBLISHED"
+    before = len(tap.statements)
+    same = m.spot_check(source, "id", sample=1000, **{k: v for k, v in DOCS.items() if k != "key"})
+    assert same["ok"] and same["sampled"] == same["identical"] == 120 and not same["differing"], same
+    assert same["columns"] == ["id", "doc_date", "bytes_src"] and same["skipped"] == ["payload", "sha256_src"]
+    asked = [q for q in tap.statements[before:] if f"FROM {qn(source)}" in q]
+    assert len(asked) == 1 and asked[0].startswith("/* fm:spot */") and "payload" not in asked[0] and "sha256" not in asked[0], asked
+
+    now = [r for r in rows if r[0] != 7]
+    i = next(n for n, r in enumerate(now) if r[0] == 9)
+    now[i] = (9, now[i][1] + dt.timedelta(days=3)) + now[i][2:]
+    make_source("spot_docs", now)
+    found = m.spot_check(source, "id", sample=1000, payload="payload", source_hash="sha256_src")
+    assert not found["ok"] and found["differing"] == {"doc_date": ["9"]} and found["gone_from_source"] == ["7"], found
+    assert found["identical"] == 118 and count(f"{TGT}.spot_docs") == 120, "the spot check must only look"
+    few = m.spot_check(source, "id", sample=10, payload="payload", source_hash="sha256_src")
+    assert few["sampled"] == 10 and few == m.spot_check(source, "id", sample=10, payload="payload", source_hash="sha256_src")
+
+    # A value that is the same on both sides must never count as a difference: NaN is not equal to itself in Python.
+    from federated_migrator import checks
+
+    assert checks._same(float("nan"), float("nan")) and checks._same(bytearray(b"ab"), b"ab") and checks._same(None, None)
+    assert not checks._same(1.0, float("nan")) and not checks._same(None, 0) and not checks._same(b"ab", b"ac")
+    numbers = make_source("spot_nan", [(i, float("nan") if i % 5 == 0 else i / 7, None if i % 9 == 0 else f"n{i}")
+                                       for i in range(50)], "id BIGINT, ratio DOUBLE, name STRING")
+    assert m.migrate(numbers, key="id", run_id=run_id("spot-nan")).status == "PUBLISHED"
+    clean = m.spot_check(numbers, "id", sample=1000)
+    assert clean["ok"] and clean["identical"] == 50 and not clean["differing"], clean
+
+
+def test_signoff_says_ready_only_when_nothing_differs_and_reports_are_kept_as_files():
+    folder = tempfile.mkdtemp(prefix="fm_reports_")
+    try:
+        rows = documents(n=100, outliers=0)
+        source = make_source("sign_docs", rows)
+        m, tap = migrator(report_dir=folder)
+        rid = run_id("sign")
+        result = m.migrate(source, run_id=rid, **DOCS)
+        assert result.status == "PUBLISHED" and not result.warnings, result.summary()
+        kept = [name for name in os.listdir(folder) if name.endswith("__sign_docs.json")]
+        assert len(kept) == 1 and rid.replace("-", "_") not in kept[0] and rid in kept[0], kept
+        with open(os.path.join(folder, kept[0]), encoding="utf-8") as handle:
+            assert json.load(handle)["merkle_root"] == result.merkle_root
+
+        options = dict(source_bytes="bytes_src", payload="payload", source_hash="sha256_src", change_marker="doc_date")
+        payload_reads = tap.payload_statements(source)
+        ready = m.signoff(source, "id", **options)
+        assert ready["ready"] and not ready["reasons"] and "READY" in ready["text"] and "NOT READY" not in ready["text"], ready["text"]
+        assert ready["runs"][0]["merkle_root"] == result.merkle_root and ready["compare"]["source_rows"] == 100
+        assert ready["spot_check"]["identical"] == 100 and tap.payload_statements(source) == payload_reads
+
+        spark().createDataFrame([(5000,) + rows[0][1:]], DOC_SCHEMA).write.format("parquet").mode("append").saveAsTable(source)
+        late = m.signoff(source, "id", **options)
+        assert not late["ready"] and "1 missing_in_target" in late["reasons"][0] and "NOT READY" in late["text"], late["text"]
+        signoffs = sorted(name for name in os.listdir(folder) if name.startswith("signoff__sign_docs__"))
+        assert len(signoffs) == 2, "a later sign-off must not overwrite an earlier one"
+
+        nothing = m.signoff(source, "id", target=f"{TGT}.never_copied_from_here") if spark().catalog.tableExists(
+            f"{TGT}.never_copied_from_here") else None
+        assert nothing is None
+        from federated_migrator import checks
+
+        assert checks.write_report(os.path.join(folder, "a", "b"), "x/y z", {"n": 1}) is None
+        assert checks.write_report(os.path.join(folder, "a", "b"), "x/y z", {"n": 2}) is None
+        assert sorted(os.listdir(os.path.join(folder, "a", "b"))) == ["x_y_z.1.json", "x_y_z.json"]
+        problem = checks.write_report(os.path.join(folder, kept[0], "below-a-file"), "x", {})
+        assert problem and "could not be written" in problem, "a report that cannot be written is reported, not raised"
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_selftest_proves_the_platform_without_reading_a_payload():
+    rows = documents(n=60, outliers=0)
+    source = make_source("self_docs", rows)
+    m, tap = migrator()
+    out = m.selftest(source, "id", doc_mb=1, docs=6, run_id="selftest-local")
+    status = {c["name"]: c["status"] for c in out["checks"]}
+    assert out["ok"] and "FAIL" not in status.values(), out["text"]
+    assert len(status) == 14 and status["idempotent writes"] == "SKIP", out["text"]  # Parquet here; Delta on Databricks
+    for name in ("tables and appends", "write options", "delete by key", "rename into the target schema", "table properties",
+                 "merkle tree", "overlapping writes", "cancel a hung read", "large documents", "source schema",
+                 "source read with hint", "single-key probe"):
+        assert status[name] == "PASS", (name, out["text"])
+    assert status["predicate pushdown"] in ("PASS", "WARN"), out["text"]
+    asked = [q for q in tap.statements if f"FROM {qn(source)}" in q and not q.startswith("EXPLAIN")]
+    assert len(asked) == 2 and not [q for q in asked if "payload" in q or "sha256" in q], asked
+    assert not [t.name for schema in ("tgt", "ctl") for t in spark().catalog.listTables(schema) if "fm_selftest" in t.name]
+    logged = spark().sql(f"SELECT * FROM {CTL}.fm_log WHERE run_id = 'selftest-local' AND event = 'SELFTEST'").collect()
+    assert len(logged) == 1 and json.loads(logged[0]["detail"])["ok"] is True and logged[0]["bad"] == 0
+
+    files = next(c for c in out["checks"] if c["name"] == "write options")
+    assert "gave 10 files" in files["detail"], files  # one partition: the limit alone decides
+    import contextlib
+
+    unlimited, _ = migrator()  # a platform that ignores the file limit, in both of its forms
+    real_append = unlimited._append
+    unlimited._settings = lambda settings: contextlib.nullcontext(set())
+    unlimited._append = lambda df, table, **kw: real_append(df, table, **{k: v for k, v in kw.items() if k != "rows_per_file"})
+    ignored = {c["name"]: c for c in unlimited.selftest(doc_mb=0)["checks"]}["write options"]
+    assert ignored["status"] == "WARN" and "1 file(s)" in ignored["detail"], ignored
+
+    broken, _ = migrator()
+    broken.refuse_rename = True  # as when the grant for publishing is missing
+    bad = broken.selftest(platform=True, doc_mb=0)
+    failed = [c for c in bad["checks"] if c["status"] == "FAIL"]
+    assert not bad["ok"] and [c["name"] for c in failed] == ["rename into the target schema"], bad["text"]
+    assert "PERMISSION_DENIED" in failed[0]["detail"] and "1 failed" in bad["text"]
+    assert {c["name"]: c["status"] for c in bad["checks"]}["large documents"] == "SKIP"
+    assert not [t.name for schema in ("tgt", "ctl") for t in spark().catalog.listTables(schema) if "fm_selftest" in t.name]
+
+
+def test_after_publish_can_be_set_for_one_table():
+    source = make_source("own_docs", documents(n=60, outliers=0))
+    m, tap = migrator(after_publish=["ALTER TABLE {table} SET TBLPROPERTIES ('from' = 'migrator')"])
+    rid = run_id("own")
+    results = m.migrate_all([
+        dict(source=source, target="own_a", **DOCS),
+        dict(source=source, target="own_b", after_publish=["ALTER TABLE {table} SET TBLPROPERTIES ('from' = 'table')"], **DOCS),
+        dict(source=source, target="own_c", after_publish=[], **DOCS),
+    ], run_id=rid)
+    assert [r.status for r in results] == ["PUBLISHED"] * 3, [r.summary() for r in results]
+    marks = [{r["key"]: r["value"] for r in spark().sql(f"SHOW TBLPROPERTIES {TGT}.{t}").collect()}.get("from")
+             for t in ("own_a", "own_b", "own_c")]
+    assert marks == ["migrator", "table", None], marks
+    assert not events(rid, f"{TGT}.own_c", "FINISH"), "an empty list means: nothing to run for this table"
+
+
+def test_job_modes_and_the_shipped_config():
+    import importlib.util
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    spec = importlib.util.spec_from_file_location("run_migration_modes", os.path.join(root, "jobs", "run_migration.py"))
+    job = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(job)
+    assert job.MODES == ("migrate", "plan", "selftest", "tail", "signoff")
+    entry = {"source": "c.s.t", "key": "id", "change_marker": "rv", "after_publish": []}
+    assert job.for_migrate(entry) == {"source": "c.s.t", "key": "id", "after_publish": []}
+    with open(os.path.join(root, "conf", "tables.json"), encoding="utf-8") as handle:
+        config = json.load(handle)
+    assert "after_publish" not in config["migrator"], "statements that name columns belong to their table"
+    import inspect
+
+    allowed = set(inspect.signature(FederatedTableMigrator.migrate).parameters) - {"self"}
+    for table in config["tables"]:
+        assert set(job.for_migrate(table)) <= allowed, f"conf/tables.json has a key migrate() does not take: {table}"
+    settings = set(inspect.signature(FederatedTableMigrator.__init__).parameters) - {"self"}
+    assert set(config["migrator"]) <= settings, set(config["migrator"]) - settings
+
+    source = make_source("mode_docs", documents(n=40, outliers=0))
+    path = os.path.join(_dir, "modes.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"migrator": {"table_format": "parquet", "read_hints": False, "staging_schema": TGT, "batch_gb": 0.0001},
+                   "tables": [dict(source=source, change_marker="doc_date", **DOCS)]}, handle)
+    base = ["--config", path, "--target-schema", TGT, "--control-schema", CTL]
+    real = job.FederatedTableMigrator
+    job.FederatedTableMigrator = lambda **settings: LocalMigrator(spark=spark(), **settings)
+    try:
+        assert job.main(base + ["--run-id", "modes-1", "--mode", "plan"]) == 0
+        assert not spark().catalog.tableExists(f"{TGT}.mode_docs"), "plan must not copy"
+        assert job.main(base + ["--run-id", "modes-1"]) == 0 and count(f"{TGT}.mode_docs") == 40
+        assert job.main(base + ["--run-id", "modes-1", "--mode", "signoff"]) == 0
+        spark().createDataFrame([(900,) + documents(n=1)[0][1:]], DOC_SCHEMA).write.format("parquet").mode("append").saveAsTable(source)
+        assert job.main(base + ["--run-id", "modes-1", "--mode", "signoff"]) == 1, "a new document on the source: not ready"
+        assert job.main(base + ["--run-id", "modes-tail-1", "--mode", "tail"]) == 0 and count(f"{TGT}.mode_docs") == 41
+        assert job.main(base + ["--run-id", "modes-1", "--mode", "signoff"]) == 0
+        # A second tail finds nothing new. That is the normal end of a cutover and must not fail the job.
+        assert job.main(base + ["--run-id", "modes-tail-2", "--mode", "tail"]) == 0 and count(f"{TGT}.mode_docs") == 41
+        nothing = [e for e in spark().sql(f"SELECT * FROM {CTL}.fm_log WHERE run_id = 'modes-tail-2'").collect()]
+        assert nothing and not [e for e in nothing if e["event"] == "PUBLISHED"]
+        # plan and migrate still fail on a source without rows
+        empty = make_source("mode_empty", [], DOC_SCHEMA)
+        with open(os.path.join(_dir, "empty.json"), "w", encoding="utf-8") as handle:
+            json.dump({"migrator": {"table_format": "parquet", "read_hints": False, "staging_schema": TGT},
+                       "tables": [dict(source=empty, **DOCS)]}, handle)
+        other = ["--config", os.path.join(_dir, "empty.json"), "--target-schema", TGT, "--control-schema", CTL]
+        assert job.main(other + ["--run-id", "modes-empty"]) == 1
+        # A sign-off that cannot be made (no such table) is a verdict, not a stack trace.
+        assert job.main(other + ["--run-id", "modes-empty", "--mode", "signoff"]) == 1
+
+        # The self-test through the job: it records under a run id of its own.
+        assert job.main(base + ["--run-id", "modes-1", "--mode", "selftest", "--selftest-doc-mb", "0"]) == 0
+        mine = spark().sql(f"SELECT run_id FROM {CTL}.fm_log WHERE event = 'SELFTEST' AND run_id LIKE '%modes-1'").collect()
+        assert [r["run_id"] for r in mine] == ["selftest-modes-1"], mine
+    finally:
+        job.FederatedTableMigrator = real
+
+    try:
+        import yaml
+    except ImportError:  # the bundle check needs PyYAML; the rest of this test does not
+        return
+    with open(os.path.join(root, "resources", "migration_job.yml"), encoding="utf-8") as handle:
+        jobs = yaml.safe_load(handle)["resources"]["jobs"]
+    load, checks_job = jobs["sqlserver_to_bronze"], jobs["migration_checks"]
+    assert checks_job["tasks"][0]["max_retries"] == 0, "a failed check must not be repeated: a sign-off is a pass over SQL Server"
+    assert load["tasks"][0]["max_retries"] > 0 and load["job_clusters"] == checks_job["job_clusters"], "the self-test must run on the load's cluster"
+    assert load["tasks"][0]["spark_python_task"] == checks_job["tasks"][0]["spark_python_task"]
+    assert [p["name"] for p in load["parameters"]] == [p["name"] for p in checks_job["parameters"]]
+    passed = load["tasks"][0]["spark_python_task"]["parameters"]
+    cli = {"--mode", "--config", "--run-id", "--target-schema", "--control-schema", "--report-dir", "--selftest-doc-mb"}
+    assert set(passed[0::2]) == cli and all(v.startswith("{{job.parameters.") for v in passed[1::2]), passed
+    conf = load["job_clusters"][0]["new_cluster"]["spark_conf"]
+    for name in FederatedTableMigrator.WRITE_CHECKS:
+        assert conf.get("spark.hadoop." + name) == "1", f"the job cluster must set {name}"
+
+
+def test_monitoring_queries_run_against_a_real_log():
+    """sql/monitoring.sql is what an operator pastes into Databricks SQL during a
+    load. Every query must at least run, and the alert must stay quiet for a
+    finished load and for a self-test."""
+    rows = documents(n=150, outliers=0)
+    source = make_source("mon_docs", rows)
+    m, tap = migrator()
+    m.fail_reads = {1: 1}
+    assert m.migrate(source, run_id="mon-1", **DOCS).status == "PUBLISHED"
+    assert m.selftest(platform=False, source=source, key="id", run_id="mon-1")["ok"]  # the worst case: it shares the run id
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "sql", "monitoring.sql"), encoding="utf-8") as handle:
+        text = handle.read().replace("main.migration", CTL).replace("'initial-load-1'", "'mon-1'")
+    queries = [q.strip() for q in re.split(r";\s*\n", text) if re.sub(r"--.*", "", q).strip()]
+    assert len(queries) == 9
+    results = [[r.asDict() for r in spark().sql(q).collect()] for q in queries]
+    progress = [r for r in results[0] if r["tbl"] == f"{TGT}.mon_docs"]
+    assert len(results[0]) == 1 and progress[0]["verified"] == progress[0]["ranges"] and progress[0]["pct_done"] == 100.0, results[0]
+    assert progress[0]["rows_verified"] == 150 and results[3][0]["read_ratio"] >= 1.0, (progress, results[3])
+    assert [r["kind"] for r in results[4]] == ["retry"] and results[6] == [], (results[4], results[6])
+    assert results[8] == [], f"the alert fired for a published load or for a self-test: {results[8]}"
+
+    # ... and it does fire for a load that was started, is not published, and went silent.
+    stale = make_source("mon_stale", rows)
+    assert m.migrate(stale, run_id="mon-1", dry_run=True, **DOCS).status == "PLANNED"
+    aged = spark().table(f"{CTL}.fm_log")  # the same log, one hour older (no SELECT * EXCEPT on Spark 3.5)
+    aged.selectExpr(*["ts - INTERVAL 1 HOUR AS ts" if c == "ts" else f"`{c}`" for c in aged.columns]).createOrReplaceTempView("fm_log_old")
+    fired = spark().sql(queries[8].replace(f"{CTL}.fm_log", "fm_log_old")).collect()
+    assert [r["tbl"] for r in fired] == [f"{TGT}.mon_stale"], fired
 
 
 # ---------------------------------------------------------------------- runner

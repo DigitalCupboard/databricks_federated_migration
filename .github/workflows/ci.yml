@@ -1,0 +1,51 @@
+name: ci
+# Every pull request: the local test suite on Spark, a lint pass for real errors,
+# and (once a workspace is configured) `databricks bundle validate` against the
+# engine pinned in databricks.yml, so a platform change shows here and not in prod.
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.11", pyspark: "3.5.*" }   # the Spark line of Databricks Runtime 16.4 LTS
+          - { python: "3.12", pyspark: "4.0.*" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - run: pip install "pyspark==${{ matrix.pyspark }}" ruff -e ".[test]"
+      - run: ruff check .
+      - run: python tests/test_local.py
+  bundle:
+    # Needs the repository variable DATABRICKS_HOST and the secrets DATABRICKS_CLIENT_ID
+    # and DATABRICKS_CLIENT_SECRET of a service principal that may do nothing but
+    # validate. Skipped until the variable exists.
+    if: ${{ vars.DATABRICKS_HOST != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      DATABRICKS_HOST: ${{ vars.DATABRICKS_HOST }}
+      DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
+      DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: databricks/setup-cli@main
+      - run: databricks bundle validate -t dev

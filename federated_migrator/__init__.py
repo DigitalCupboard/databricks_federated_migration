@@ -6,10 +6,11 @@ from . import merkle
 from .flow import Aimd, SourceUnavailable
 from .migrator import (DriftError, FederatedTableMigrator, IntegrityError, Result, StillChanging, add_digests,
                        classify, pushdown_verdict)
-from .merkle import verify_proof
+from .merkle import proof_root, verify_proof
 from .plan import Batch
 from .sql import ConfigError
 
 __all__ = ["FederatedTableMigrator", "Result", "Batch", "Aimd", "ConfigError", "IntegrityError", "DriftError",
-           "StillChanging", "SourceUnavailable", "classify", "add_digests", "pushdown_verdict", "merkle", "verify_proof"]
-__version__ = "0.4.0"
+           "StillChanging", "SourceUnavailable", "classify", "add_digests", "pushdown_verdict", "merkle", "verify_proof",
+           "proof_root"]
+__version__ = "0.5.1"

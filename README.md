@@ -1,4 +1,4 @@
-# FederatedTableMigrator 0.4
+# FederatedTableMigrator 0.5
 
 Copies a SQL Server table into a Unity Catalog Delta table through the
 foreign catalog you already have. Built for large tables of zipped documents,
@@ -31,6 +31,13 @@ print(result.summary())
 `sql/source_view.sql` creates the view that supplies `sha256_src` and
 `bytes_src`. It is the only object the migration needs on SQL Server.
 
+**Before the first load on a workspace, run the self-test** (`m.selftest(source, "id")`,
+or the job with `mode=selftest`). In a few minutes, and without reading a
+payload from SQL Server, it proves on your compute what the local tests
+cannot: Delta, the rename between schemas, idempotent writes, documents as
+large as yours, cancellation, and that the key predicate reaches SQL Server.
+`RUNBOOK.md` takes you through the first run step by step.
+
 ## What a run does
 
 | Step | What SQL Server is asked for | What happens on Databricks |
@@ -61,6 +68,7 @@ bytes stored. It is 1.0 when nothing was read twice; the job log and the
 | The run stops between the narrow pass and the plan | The plan is cut again from the keys already landed | None |
 | The key predicate would not reach the source | Refused before any payload is read | None |
 | A payload is larger than `max_doc_mb` | Refused at planning, with the keys | None |
+| This compute cannot take the largest document | From 64 MB up, the range that holds the largest document is copied and verified first, alone. If it cannot be, no other range is read and the run says so | One range, instead of days of reads for a table that cannot be finished |
 | The final gate finds a difference | The ranges are compared one by one with the digests they recorded; only those that differ are invalidated, then repaired by key on the next call. No payload is re-hashed to find them | Keys of those ranges |
 
 ## Resume, tail load, compare
@@ -79,6 +87,16 @@ bytes stored. It is 1.0 when nothing was read twice; the job log and the
 - **Compare.** `m.compare(source, "id", source_bytes="bytes_src")` makes one
   narrow pass and reports, without changing anything, which keys are new on
   the source, gone from the source, or changed in length since the copy.
+  With `change_marker="rv"` (a `rowversion` or modified-date column that the
+  view exposes and the copy therefore carries) it also finds documents
+  replaced by one of the same length.
+- **Spot check.** `m.spot_check(source, "id", payload="payload", source_hash="sha256_src")`
+  reads 200 rows again by key, without payload and hash, and compares every
+  other column with the copy: the columns the SHA-256 does not cover.
+- **Sign-off.** `m.signoff(source, "id", ...)` puts the evidence for a cutover
+  in one report: what every published run recorded, what `compare` finds now,
+  the spot check, what is held in quarantine, and a verdict, READY or NOT
+  READY with the reasons. One narrow pass; no payload.
 - **Clean up.** `m.cleanup(source, run_id=...)` drops what an abandoned run
   left behind.
 - **One session per run.** A second session on the same `run_id` is refused
@@ -103,14 +121,46 @@ definition, in plain Python.
   `result.digest_src`: those sums do not depend on the ranges.
 - `proof = m.prove("main.bronze.docs", "initial-load-1", 4711)` returns
   the document's payload hash and the few dozen hashes that lead to the root;
-  `verify_proof(proof)` checks it with nothing but SHA-256. A proof reads the
-  keys and hashes of one range of the table, no payload and nothing from SQL
-  Server. If the table was changed after it was published, `prove` says so.
+  `verify_proof(proof, root)` checks it with nothing but SHA-256. A proof reads
+  the keys and hashes of one range of the table, no payload and nothing from
+  SQL Server. If the table was changed after it was published, `prove` says so.
+- **`root` is the root you hold**, from the run's report, and never the one
+  inside the proof. A proof carries its own root, so anyone can build one that
+  holds together for a document that was never in the table; only the
+  comparison with a root kept elsewhere ties it to the table. For the same
+  reason, keep the root where the migration identity cannot rewrite it: set
+  `report_dir` to storage with an immutability policy, or copy the root from
+  the job log into your change record. The table property and `fm_log` are
+  both writable by the identity that ran the load.
 
 The tree is evidence. The checks that decide whether a table may be published
 use sums of two fast 64-bit hashes of each row's key, length and payload
 hash. Sums add up across ranges and need no sorting, which is what makes the
 final gate a single scan; see the top of `merkle.py`.
+
+## Large documents
+
+Three things go wrong with documents of tens or hundreds of megabytes on
+default settings, and a run now handles each:
+
+- **Writing.** Parquet looks at the size of a page and of a row group only
+  after 100 rows. A hundred 30 MB documents are then one page of 3 GB, which
+  cannot be written, or cannot be read back. Measured on local Spark with 2 MB
+  documents: the first row group held 100 rows and 200 MB with the defaults,
+  62 rows and 124 MB with the size checked from the first row. The run sets
+  `parquet.page.size.row.check.min` and `parquet.block.size.row.check.min` to 1
+  for its session, and the job cluster sets them too. Row groups near 128 MB
+  also keep the published table readable for everyone else with default
+  settings.
+- **Reading back.** Spark's Parquet reader fills batches of 4,096 values. The
+  run sizes `spark.sql.parquet.columnarReaderBatchSize` from the largest
+  document the plan knows of, so one batch holds at most about 256 MB.
+- **Finding out late.** The range with the largest document is copied and
+  verified first (see the table above), and the self-test writes and reads
+  back documents of the size you tell it before any load starts.
+
+If the compute does not accept a setting (serverless may not), the run warns
+and names it.
 
 ## Operating a long load
 
@@ -151,19 +201,21 @@ read.
 | `fetch_mb`, `read_hints` | 64, on | Size of one JDBC fetch, sent as `WITH ('fetchSize' n)` |
 | `allow_empty` | off | Publish an empty table when the source returns no rows |
 | `lineage` | off | Add `_fm_range` and `_fm_loaded_at` columns |
-| `after_publish` | none | SQL run on the published table (`{table}`): owner, constraints, comment, statistics. A failing statement is reported; the table stays published |
+| `after_publish` | none | SQL run on the published table (`{table}`): owner, constraints, comment, statistics. A failing statement is reported; the table stays published. `migrate(after_publish=[...])`, or the table's entry in `conf/tables.json`, replaces it for one table |
+| `report_dir` | none | Folder (a Unity Catalog volume, for example) that receives the final report of every published run and every sign-off as a JSON file. Nothing is overwritten |
 | `preflight` | on | The rights check, the plan check and the document probe |
 | `merkle` | on | Build the Merkle tree, put its root on the table, allow `prove()` |
 
 `migrate()` takes `source`, `key` and optionally `payload`, `source_hash`,
 `source_bytes`, `target`, `snapshot`, `run_id`, `publish`, `replace`,
-`append`, `dry_run`, `takeover`. `target` may be a full name or a table name
-inside `target_schema`.
+`append`, `dry_run`, `takeover`, `after_publish`. `target` may be a full name or
+a table name inside `target_schema`.
 
 Thresholds that rarely need changing are attributes of the class
 (`REPAIR_KEYS`, `BISECT`, `MAX_SPLITS`, `PROBE_SECONDS`, `STALL_SECONDS`,
 `MIN_MB_PER_SECOND`, `BREAKER`, `COOLOFF_SECONDS`, `MAX_TRIPS`,
-`LEASE_SECONDS`, `CONTROL_SECONDS`); set them on the instance.
+`LEASE_SECONDS`, `CONTROL_SECONDS`, `READ_BATCH_BYTES`, `CANARY_BYTES`); set
+them on the instance.
 
 ## Run as a job
 
@@ -176,9 +228,32 @@ UTC. `sql/grants.sql` has the grants for the service principal.
 
 A job retry is cheap for SQL Server: it reads only what is still missing.
 
+The bundle deploys two jobs on one cluster definition and one entry point.
+The job parameter `mode` says what a run does:
+
+| Job | `mode` | What it does | Asked of SQL Server |
+|---|---|---|---|
+| load (`sqlserver_to_bronze`), retried 3 times | `migrate` | Copy, verify, repair, publish (the default) | Each range once |
+| | `plan` | Plans every table and stops | One narrow pass per table |
+| | `tail` | Adds the rows above each target's largest key. Use a new `run_id`. Nothing new is a success | The new rows |
+| checks (`migration_checks`), never retried | `selftest` | Proves the compute and, for every table in the config, the federation hint and the key predicate (the default) | One key value and one count by key per table |
+| | `signoff` | Compares source and copy, spot-checks the other columns, prints READY or NOT READY | One narrow pass and 200 rows by key per table |
+
+The checks have a job of their own because the load's task is retried, which
+is right for a load (a retry reads only what is missing) and wrong for a
+check: a sign-off that says NOT READY would otherwise make its pass over SQL
+Server four times, and a failed self-test would write its test documents four
+times.
+
+In `prod` the bundle needs the service principal's application ID
+(`--var migration_sp_app_id=...`); validation fails without it. The code is
+deployed as workspace files, not as a wheel, so that deploying from a workspace
+Git folder works without a build step; `pyproject.toml` is there for local
+installs, tests and CI.
+
 ## What was tested, and what was not
 
-`python3 tests/test_local.py` runs 42 tests on a real local Spark, with zipped
+`python3 tests/test_local.py` (or `pytest`) runs 52 tests on a real local Spark, with zipped
 XML payloads whose hashes and digests are computed independently in Python.
 Every statement sent towards the source is recorded, and the tests assert how
 often the source was read: one narrow pass, each range once, and by-key reads
@@ -186,8 +261,18 @@ only for the documents that needed them. The Merkle root of a test table is
 recomputed in the test from the fixture alone and must match. One test runs against a real JDBC
 database, where the plan shows the key range sent to the database, and a
 second catalog on the same database that never sends predicates is refused.
+The nine tests added in 0.5 cover the proof check against a forged proof, the
+row cap that keeps a tree for every range, the settings for large documents,
+the largest-document range going first, the change marker, the spot check, the
+sign-off and its files, the self-test, and the job's modes; 0.5.1 added one
+that runs every query of `sql/monitoring.sql` against a real event log, and
+checks on the two jobs of the bundle. All 52 pass on
+Spark 3.5.10 (the line Databricks Runtime 16.4 is built on) and on Spark
+4.0.5; CI (`.github/workflows/ci.yml`) runs both on every pull request.
 
-Not tested, because Delta and Lakehouse Federation exist only on Databricks:
+Not tested here, because Delta and Lakehouse Federation exist only on
+Databricks. **The self-test checks the first five of these on your workspace**
+before a load starts, and records the result in `fm_log`:
 
 - `USING delta`, `DELETE FROM`, the rename from the control schema into the
   target schema, and concurrent appends: the tests use Parquet tables in one
@@ -208,19 +293,11 @@ Not tested, because Delta and Lakehouse Federation exist only on Databricks:
 
 ## First run on Databricks
 
-1. Create the view; check that `payload` arrives as `binary`.
-2. `databricks bundle validate -t dev`, then deploy to `dev`.
-3. `migrate(..., dry_run=True)` on the smallest real table: one narrow pass.
-   Time it; it is the only planning cost. Read the plan in `fm_log`.
-4. Run that table completely. In `fm_log`, the `PREFLIGHT` event must say
-   `"pushdown": "pushed"` (or name a probe time of a second or two), and the
-   result's read ratio must be 1.0.
-5. Break it on purpose once: stop the job mid-run and start it again; the
-   resumed run must read only the ranges that were not verified.
-6. Watch MB/s and the stream count in the job log for the first hour of the
-   large table, then set `max_streams` to what SQL Server and the link can
-   sustain. Time one range with and without `sha256_src` in the view if you
-   want to know what the hashing costs SQL Server.
+`RUNBOOK.md` is the plan for the live test, with what must be true after each
+step: self-test, plan, one small table end to end, a run stopped on purpose
+and resumed, sign-off, and only then the large table. It also has the queries
+for watching a long load (`sql/monitoring.sql`), the cutover, and what each
+status asks of you.
 
 After the large table is published, `VACUUM` it once (failed attempts leave
 unreferenced files) and `OPTIMIZE` the `fm_log` table.
@@ -229,9 +306,10 @@ unreferenced files) and `OPTIMIZE` the `fm_log` table.
 
 - The copy holds each row as it was when its range was read. A document
   replaced on the source by one of the same length after it was copied is not
-  noticed by `compare`; a different length is.
+  noticed by `compare` unless it is given a `change_marker`; a different
+  length always is.
 - Only the payload is verified by hash. Other columns are covered by row and
-  key reconciliation, not by content. Check the type mapping of date-time
+  key reconciliation, and by `spot_check()` on a sample, not row by row. Check the type mapping of date-time
   columns on one known row before the large load; the pre-flight lists them.
 - The key must be an integer, decimal, date or timestamp column, and indexed
   on the source. Strings and GUIDs sort differently on the two engines.
@@ -242,13 +320,18 @@ unreferenced files) and `OPTIMIZE` the `fm_log` table.
   narrow pass reads more than keys and lengths.
 - Rows with a NULL key are copied as one range and cannot be repaired, set
   aside or read in pieces one by one.
-- The Merkle root covers keys and payload hashes, not the other columns. It is
-  not built for a range of more than 1,048,576 rows (only possible when
-  `batch_rows` is raised above that).
+- The Merkle root covers keys and payload hashes, not the other columns. One
+  tree takes 1,048,576 rows, and the planner keeps every range within that
+  (a table of documents under 4 KB is cut by rows in effect). A range that
+  outgrows it later, re-planned under `drift="follow"`, is still verified,
+  and the run warns that no root was recorded.
+- Read deadlines need a SparkContext (dedicated access mode). Without one, a
+  hung read holds its stream until the job is stopped; the self-test says
+  which case you are in.
 - Keep the key among the first 32 columns so Delta keeps min/max statistics
   for it; verification relies on them to find a range quickly.
 
-`CHANGES.md` lists what changed in 0.4 and 0.3, and why.
+`CHANGES.md` lists what changed in 0.5, 0.4 and 0.3, and why.
 
 ## License
 

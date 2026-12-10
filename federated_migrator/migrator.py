@@ -1,4 +1,4 @@
-"""FederatedTableMigrator 0.4: copy a federated SQL Server table into Delta.
+"""FederatedTableMigrator 0.5: copy a federated SQL Server table into Delta.
 
     from federated_migrator import FederatedTableMigrator
 
@@ -30,6 +30,7 @@ reused, verified ranges are skipped, a published run is left alone.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime as _dt
 import hashlib
@@ -145,6 +146,7 @@ class _Job:
     source_bytes: Optional[str]
     snapshot: Optional[str]
     append: bool
+    after_publish: Optional[tuple] = None  # this table's own statements; None means the migrator's
 
     @property
     def raw(self) -> str:
@@ -258,6 +260,14 @@ class FederatedTableMigrator:
     MAX_TRIPS = 5  # failed probes before the run stops reading
     LEASE_SECONDS = 240.0  # another session that logged within this time owns the run; 0 turns the lease off
     CONTROL_SECONDS = 60.0  # how often the control table is read
+    READ_BATCH_BYTES = 256 * 1024**2  # most payload bytes one batch of the Parquet reader may have to hold
+    UNSIZED_READ_BATCH = 64  # rows per reader batch when the source reports no payload lengths
+    CANARY_BYTES = 64 * 1024**2  # a document this large: its range is copied and verified first, alone; 0 turns this off
+    # Parquet looks at the size of a page and of a row group only after 100 rows
+    # by default. A hundred large documents are then one page and one row group
+    # of several gigabytes, more than a writer or a reader can hold in one piece.
+    # Checked from the first row, row groups stay near their 128 MB target.
+    WRITE_CHECKS = {"parquet.page.size.row.check.min": "1", "parquet.block.size.row.check.min": "1"}
 
     def __init__(
         self,
@@ -286,6 +296,7 @@ class FederatedTableMigrator:
         preflight: bool = True,
         merkle: bool = True,
         after_publish: Sequence[str] = (),
+        report_dir: Optional[str] = None,
     ):
         """
         target_schema   "catalog.schema" that receives the tables
@@ -313,7 +324,11 @@ class FederatedTableMigrator:
         preflight       check publish rights and predicate pushdown before the first range is read
         merkle          build a Merkle tree over every key and payload hash, put its root on the
                         published table, and allow prove()
-        after_publish   SQL statements run once the table is published; {table} is the target
+        after_publish   SQL statements run once the table is published; {table} is the target.
+                        migrate(after_publish=[...]) replaces them for one table
+        report_dir      folder (for example a Unity Catalog volume) that receives the final report of
+                        every published run and every sign-off as a JSON file. Files are never
+                        overwritten. Use a place the migration identity cannot rewrite afterwards
         """
         if drift == "accept":  # 0.2 name; it copied without reconciling, which 0.3 no longer offers
             drift = "follow"
@@ -343,6 +358,7 @@ class FederatedTableMigrator:
         self.allow_empty, self.lineage, self.preflight = bool(allow_empty), bool(lineage), bool(preflight)
         self.merkle, self._merkle_checked = bool(merkle), False
         self.after_publish = list(after_publish)
+        self.report_dir = report_dir or None
         self.log_table = f"{self.control_schema}.fm_log"
         self.quarantine_table = f"{self.control_schema}.fm_quarantine"
         self.control_table = f"{self.control_schema}.fm_control"
@@ -373,6 +389,7 @@ class FederatedTableMigrator:
         append: bool = False,
         dry_run: bool = False,
         takeover: bool = False,
+        after_publish: Optional[Sequence[str]] = None,
     ) -> Result:
         """
         source        three-part name of the foreign table, or of a view over it
@@ -386,10 +403,13 @@ class FederatedTableMigrator:
         append        tail load: add rows to an existing target. Without `snapshot`, the rows
                       whose key is above the target's largest key are copied
         takeover      continue a run that another session still appears to hold
+        after_publish statements for this table, instead of the migrator's own
         """
         started = time.monotonic()
         job = self._job(run_id or uuid.uuid4().hex, source, key, payload, source_hash, source_bytes, target,
                         snapshot, append)
+        if after_publish is not None:
+            job = dataclasses.replace(job, after_publish=tuple(after_publish))
         result = Result("INCOMPLETE", job.run_id, job.source, job.target, job.staging)
         self._ensure_log()
         state = self._state(job)
@@ -418,10 +438,14 @@ class FederatedTableMigrator:
         return results
 
     def compare(self, source: str, key: str, *, target: Optional[str] = None, source_bytes: Optional[str] = None,
-                snapshot: Optional[str] = None, sample: int = 20) -> dict:
+                snapshot: Optional[str] = None, sample: int = 20, change_marker: Optional[str] = None) -> dict:
         """What changed on the source since the copy: one narrow pass (key and
         length), compared with the target on Databricks. Finds rows that are
-        new, gone, or whose length changed. Changes nothing."""
+        new, gone, or whose length changed. Changes nothing.
+
+        `change_marker` names a column that changes whenever a row does (a
+        rowversion, or a modified date) and that the copy carries too. With it
+        the pass also finds documents replaced by one of the same length."""
         src = parts(source, 3)
         target = self._target(source, target)
         columns = {f.name.lower(): f.name for f in self.spark.table(qn(target)).schema.fields}
@@ -429,24 +453,32 @@ class FederatedTableMigrator:
             raise ConfigError(f"key column {key!r} is not in {target}")
         if source_bytes and source_bytes.lower() not in columns:
             raise ConfigError(f"source_bytes column {source_bytes!r} is not in {target}")
+        if change_marker and change_marker.lower() not in columns:
+            raise ConfigError(f"change_marker column {change_marker!r} is not in {target}: the copy must carry it "
+                              "(add it to the source view before the load)")
+        marked = bool(change_marker)
+        s_m, t_m = (", MAX(m) AS m", f", MAX({qi(columns[change_marker.lower()])}) AS m") if marked else ("", "")
         k = qi(columns[key.lower()])
         length = f"CAST({qi(columns[source_bytes.lower()])} AS BIGINT)" if source_bytes else "CAST(NULL AS BIGINT)"
         scratch = f"{self.control_schema}.fm_cmp_{uuid.uuid4().hex[:10]}"
         where = f" WHERE {snapshot}" if snapshot else ""
         try:
             source_rows = scan_source(self, source=".".join(src), key=key, bytes_col=source_bytes, snapshot=snapshot,
-                                      raw=scratch, hint=self._hint(100_000))
+                                      raw=scratch, hint=self._hint(100_000), marker_col=change_marker)
+            same_marker = " AND s.m <=> t.m" if marked else ""
+            in_place = "WHEN NOT (s.b <=> t.b) THEN 'size_changed' ELSE 'changed_in_place'" if marked else "ELSE 'size_changed'"
             diff = f"""
                 SELECT CAST(COALESCE(s.k, t.k) AS STRING) AS k,
                        CASE WHEN t.c IS NULL THEN 'missing_in_target' WHEN s.c IS NULL THEN 'gone_from_source'
-                            WHEN s.c <> t.c THEN 'count_differs' ELSE 'size_changed' END AS kind
-                FROM (SELECT k, COUNT(*) AS c, SUM(b) AS b FROM {qn(scratch)} GROUP BY k) s
-                FULL OUTER JOIN (SELECT {k} AS k, COUNT(*) AS c, SUM({length}) AS b FROM {qn(target)}{where} GROUP BY {k}) t
+                            WHEN s.c <> t.c THEN 'count_differs' {in_place} END AS kind
+                FROM (SELECT k, COUNT(*) AS c, SUM(b) AS b{s_m} FROM {qn(scratch)} GROUP BY k) s
+                FULL OUTER JOIN (SELECT {k} AS k, COUNT(*) AS c, SUM({length}) AS b{t_m} FROM {qn(target)}{where} GROUP BY {k}) t
                   ON s.k <=> t.k
-                WHERE NOT (s.c <=> t.c AND s.b <=> t.b)"""
+                WHERE NOT (s.c <=> t.c AND s.b <=> t.b{same_marker})"""
             out = {"source_rows": source_rows,
                    "target_rows": int(self._scalar(f"SELECT COUNT(*) FROM {qn(target)}{where}")),
-                   "missing_in_target": 0, "gone_from_source": 0, "count_differs": 0, "size_changed": 0, "samples": {}}
+                   "missing_in_target": 0, "gone_from_source": 0, "count_differs": 0, "size_changed": 0,
+                   **({"changed_in_place": 0} if marked else {}), "samples": {}}
             for row in self._rows(f"SELECT kind, COUNT(*) AS n FROM ({diff}) GROUP BY kind"):
                 out[row["kind"]] = int(row["n"])
             for row in self._rows(f"SELECT kind, k FROM (SELECT kind, k, row_number() OVER (PARTITION BY kind ORDER BY k) AS r "
@@ -455,6 +487,30 @@ class FederatedTableMigrator:
             return out
         finally:
             self._drop(scratch)
+
+    def spot_check(self, source: str, key: str, **options: Any) -> dict:
+        """Read a sample of rows again by key, WITHOUT their payload and hash,
+        and compare every other column with the copy. See checks.spot_check."""
+        from . import checks
+
+        return checks.spot_check(self, source, key, **options)
+
+    def signoff(self, source: str, key: str, **options: Any) -> dict:
+        """The evidence for a cutover decision in one report: what the runs
+        recorded, what compare() finds now, and a spot check of the other
+        columns. One narrow pass over the source. See checks.signoff."""
+        from . import checks
+
+        return checks.signoff(self, source, key, **options)
+
+    def selftest(self, source: Optional[str] = None, key: Optional[str] = None, **options: Any) -> dict:
+        """Prove on this compute what the local tests cannot: Delta, the rename
+        between schemas, idempotent writes, large documents, cancellation and,
+        with `source`, the federation hints. Reads no payload from the source.
+        See selftest.run."""
+        from . import selftest
+
+        return selftest.run(self, source=source, key=key, **options)
 
     def cleanup(self, source: str, *, run_id: str, target: Optional[str] = None) -> list:
         """Drop what an abandoned run left behind: its staging table and
@@ -755,7 +811,11 @@ class FederatedTableMigrator:
         return f" WITH ('fetchSize' {int(fetch_rows)})" if self.read_hints else ""
 
     def _where(self, job: _Job, *conditions: str) -> str:
-        every = [f"({c})" for c in conditions if c] + ([f"({job.snapshot})"] if job.snapshot else [])
+        return self._where_of(job.snapshot, *conditions)
+
+    @staticmethod
+    def _where_of(snapshot: Optional[str], *conditions: str) -> str:
+        every = [f"({c})" for c in conditions if c] + ([f"({snapshot})"] if snapshot else [])
         return " WHERE " + " AND ".join(every) if every else ""
 
     def _length(self, job: _Job) -> str:
@@ -779,8 +839,16 @@ class FederatedTableMigrator:
                 raw=job.raw, hint=self._hint(100_000)), f"{job.target}: planning pass")
             self._event(job, "SCANNED", rows=rows)
         by_bytes = job.source_bytes is not None
+        # With the tree on, no range may hold more rows than one tree takes: a
+        # table of small documents would otherwise end up without a root.
+        max_rows = merkle.MAX_LEAVES if self.merkle else None
+        if max_rows and not by_bytes and self.batch_rows > max_rows:
+            log.warning("%s: batch_rows=%s is above the %s rows one Merkle tree takes; ranges are cut at %s rows. "
+                        "Pass merkle=False to keep larger ranges", job.target, f"{self.batch_rows:,}", f"{max_rows:,}",
+                        f"{max_rows:,}")
         plan, info = cut_manifest(self, raw=job.raw, manifest=job.manifest, key=job.key, key_type=job.key_type,
-                                  by_bytes=by_bytes, target=self.batch_bytes if by_bytes else self.batch_rows)
+                                  by_bytes=by_bytes, target=self.batch_bytes if by_bytes else self.batch_rows,
+                                  max_rows=max_rows)
         self.last_plan_info = info
         if by_bytes:  # before a single payload is asked for
             big = self._rows(f"SELECT CAST(k AS STRING) AS k, b FROM {qn(job.manifest)} WHERE b > {self.max_doc_bytes} "
@@ -902,11 +970,7 @@ class FederatedTableMigrator:
 
         first = next((b for b in todo if b.lo is not None), None)
         if first is not None:  # does the key predicate reach SQL Server?
-            try:
-                plan_text = "\n".join(str(r[0]) for r in self._rows("EXPLAIN FORMATTED " + self._range_sql(job, first)))
-            except Exception as exc:  # noqa: BLE001
-                plan_text = f"EXPLAIN failed: {exc}"
-            verdict = pushdown_verdict(plan_text, job.key)
+            verdict, plan_text = self._pushdown(self._range_sql(job, first), job.key)
             findings["pushdown"] = verdict
             if verdict == "not pushed":
                 raise ConfigError(f"the key predicate is not sent to the source: every one of {len(plan):,} ranges would "
@@ -919,6 +983,24 @@ class FederatedTableMigrator:
             log.warning("%s: %s", job.target, warning)
         self._event_safe(job, "PREFLIGHT", detail=json.dumps({**findings, "warnings": warnings}))
         return warnings
+
+    def _pushdown(self, sql: str, key: str) -> tuple:
+        """(verdict, plan text) for one statement: is its key predicate sent to
+        the source? The formatted plan is asked first. Where it does not say,
+        the plain plan is asked as well: Spark 3.5 leaves an empty list of
+        pushed filters out of the formatted plan, so a scan that receives no
+        predicate at all looks there like one this version cannot read."""
+        first = ""
+        for form in ("EXPLAIN FORMATTED ", "EXPLAIN "):
+            try:
+                plan_text = "\n".join(str(r[0]) for r in self._rows(form + sql))
+            except Exception as exc:  # noqa: BLE001
+                plan_text = f"EXPLAIN failed: {exc}"
+            first = first or plan_text
+            verdict = pushdown_verdict(plan_text, key)
+            if verdict != "unknown":
+                return verdict, plan_text
+        return "unknown", first
 
     def _probe(self, job: _Job, first: Batch) -> dict:
         """Fetch one small document by key, with a deadline. A key predicate
@@ -1033,6 +1115,69 @@ class FederatedTableMigrator:
                 return
             time.sleep(min(5.0, max(0.05, self.CONTROL_SECONDS)))
 
+    def _document_settings(self, job: _Job, plan: Sequence[Batch]) -> dict:
+        """Session settings a run needs to write, and read back, large payloads."""
+        if not job.payload:
+            return {}
+        settings = dict(self.WRITE_CHECKS)
+        rows = self._read_batch(job, plan)
+        if rows:
+            settings["spark.sql.parquet.columnarReaderBatchSize"] = str(rows)
+        return settings
+
+    def _read_batch(self, job: _Job, plan: Sequence[Batch]) -> Optional[int]:
+        """Rows per batch for reading stored payloads back, or None to leave
+        the reader alone.
+
+        Spark's Parquet reader fills a batch of 4,096 values per column before
+        handing it on, and the bytes of one batch must fit one array (2 GB).
+        With documents above half a megabyte on average a default batch does
+        not fit, and the read that hashes the stored bytes fails. The batch is
+        therefore sized from the largest document the plan knows of.
+        """
+        if not job.payload or not plan:
+            return None
+        sizes = [b.max_bytes for b in plan]
+        if not job.source_bytes or any(size is None for size in sizes):
+            return self.UNSIZED_READ_BATCH
+        largest = max(sizes)
+        rows = max(1, min(4096, self.READ_BATCH_BYTES // largest)) if largest > 0 else 4096
+        return rows if rows < 4096 else None
+
+    @contextlib.contextmanager
+    def _settings(self, settings: dict) -> Any:
+        """Session settings for the length of a run, put back afterwards.
+        Yields the names that could be set."""
+        previous: dict = {}
+        for name, value in settings.items():
+            try:
+                before = self.spark.conf.get(name, None)
+                self.spark.conf.set(name, str(value))
+                previous[name] = before
+            except Exception as exc:  # noqa: BLE001 - e.g. compute that does not allow the setting
+                log.warning("could not set %s=%s: %s", name, value, str(exc)[:200])
+        try:
+            yield set(previous)
+        finally:
+            for name, before in previous.items():
+                try:
+                    if before is None:
+                        self.spark.conf.unset(name)
+                    else:
+                        self.spark.conf.set(name, before)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _canary(self, job: _Job, todo: Sequence[Batch]) -> Optional[Batch]:
+        """The range that holds the largest document, when that document is
+        large. It has to be read anyway; read first and alone, it shows within
+        one range whether this compute can land, read back and hash the
+        largest document, instead of on the third day of the load."""
+        if not self.CANARY_BYTES or not job.payload or len(todo) < 2:
+            return None
+        biggest = max(todo, key=lambda b: b.max_bytes or 0)
+        return biggest if (biggest.max_bytes or 0) >= self.CANARY_BYTES else None
+
     def _generation(self, job: _Job, seq: int) -> int:
         with self._lock:
             return self._resets.get((job.tag, seq), 0)
@@ -1136,6 +1281,10 @@ class FederatedTableMigrator:
         the SHA-256 the source sent with it."""
         stg, k = qn(job.staging), qi(job.key)
         tree = self.merkle and batch.rows <= merkle.MAX_LEAVES
+        if self.merkle and not tree:
+            log.warning("%s range %d holds %s rows, more than one Merkle tree takes (%s): it is verified, but no root is "
+                        "recorded for it and the table gets none", job.target, batch.seq, f"{batch.rows:,}",
+                        f"{merkle.MAX_LEAVES:,}")
         columns = [f"{k} AS k", f"{self._length(job)} AS len_src", f"{self._content(job)} AS recorded"]
         checks = ""
         if job.payload:
@@ -1574,14 +1723,15 @@ class FederatedTableMigrator:
         constraints, comments, statistics). The table is already published, so a
         statement that fails is reported, not raised."""
         failed = []
-        for statement in self.after_publish:
+        statements = self.after_publish if job.after_publish is None else list(job.after_publish)
+        for statement in statements:
             sql = statement.replace("{table}", qn(job.target))
             try:
                 self.spark.sql(sql)
             except Exception as exc:  # noqa: BLE001
                 failed.append(f"after_publish failed: {sql[:120]}: {str(exc)[:200]}")
-        if self.after_publish:
-            self._event_safe(job, "FINISH", detail=json.dumps({"statements": len(self.after_publish), "failed": failed}))
+        if statements:
+            self._event_safe(job, "FINISH", detail=json.dumps({"statements": len(statements), "failed": failed}))
         return failed
 
     def _migrate(self, job: _Job, state: _State, result: Result, started: float, publish: bool, replace: bool,
@@ -1617,6 +1767,10 @@ class FederatedTableMigrator:
             state = self._state(job)
         plan = state.plan
         if not plan and not self.allow_empty:
+            if job.append:  # for a tail load this is the normal end of a cutover, not a sign of missing grants
+                return self._finish(job, result, state, "EMPTY", started,
+                                    "the source holds no rows for this tail (nothing above the target's largest key, "
+                                    "or nothing that matches the snapshot given): nothing was added")
             return self._finish(job, result, state, "EMPTY", started,
                                 "the source returned no rows, so nothing was published; check the grants and the "
                                 "snapshot predicate, or pass allow_empty=True if an empty table is right")
@@ -1630,16 +1784,54 @@ class FederatedTableMigrator:
             result.warnings += self._preflight(job, plan, todo)
         self._ensure_staging(job)
         result.warnings += [w for w in [self._check_merkle()] if w]
-        stopped = ""
+        # Payloads are written as they arrive and read back to be hashed (and
+        # once more by a tail load's append): both need settings that fit the
+        # largest document, for the length of this run.
+        wanted = self._document_settings(job, plan)
+        with self._settings(wanted) as applied:
+            refused = sorted(set(wanted) - set(applied))
+            if refused:
+                result.warnings.append(
+                    f"this compute did not accept {', '.join(f'{name}={wanted[name]}' for name in refused)}: writing or "
+                    "reading back large documents may fail. Set them in the cluster's Spark config "
+                    "(resources/migration_job.yml shows how)")
+            reader = "spark.sql.parquet.columnarReaderBatchSize"
+            if reader in wanted and reader not in refused:
+                log.info("%s: stored payloads are read back %s row(s) per batch", job.target, wanted[reader])
+            return self._copy_and_publish(job, state, result, started, publish, plan, todo, resumed)
+
+    def _copy_and_publish(self, job: _Job, state: _State, result: Result, started: float, publish: bool,
+                          plan: Sequence[Batch], todo: Sequence[Batch], resumed: bool) -> Result:
+        stopped, canary_note = "", ""
         if todo:
             log.info("%s: %d of %d ranges to do%s", job.target, len(todo), len(plan), " (resuming)" if resumed else "")
             # Only when staging already holds rows can part of a range be there; an
             # empty staging table (a first run, or one that follows a dry run) means
             # every range is read in one go, without asking what is missing.
             landed = bool(self._rows(f"SELECT 1 FROM {qn(job.staging)} LIMIT 1"))
-            flow = self._run(job, todo, landed, state)
-            stopped = flow.reason if flow.aborted else ""
-            state = self._state(job)
+            canary = self._canary(job, todo)
+            if canary is not None:
+                size = (canary.max_bytes or 0) / 1024**2
+                log.info("%s: range %d holds the largest document (%.0f MB); it is copied and verified first, alone",
+                         job.target, canary.seq, size)
+                flow = self._run(job, [canary], landed, state)
+                state = self._state(job)
+                if _event_of(state.last, canary.seq) == "VERIFIED":
+                    todo = [b for b in todo if b.seq != canary.seq]
+                else:  # the rest would be read for a table that cannot be finished as things are
+                    stopped = flow.reason if flow.aborted else ""
+                    # Say what happened, not why: the same range fails when the compute cannot
+                    # take the document and when the source is down, and only the recorded
+                    # error tells the two apart.
+                    error = (state.last.get(canary.seq) or {}).get("detail") or ""
+                    outcome = f"it failed ({error[:200]})" if error and not stopped else "it is not done"
+                    canary_note = (f"range {canary.seq} holds the largest document ({size:,.1f} MB) and is copied "
+                                   f"first; {outcome}, so no other range was read")
+                    todo = []
+            if todo:
+                flow = self._run(job, todo, landed, state)
+                stopped = flow.reason if flow.aborted else ""
+                state = self._state(job)
             plan = state.plan
 
         pending = [b for b in plan if _event_of(state.last, b.seq) != "VERIFIED"]
@@ -1649,6 +1841,8 @@ class FederatedTableMigrator:
             drifted = sum(detail.startswith("drift") for _, detail in details)
             unverified = sum(detail.startswith("integrity") for _, detail in details)
             notes = []
+            if canary_note:
+                notes.append(canary_note)
             if stopped:
                 notes.append(stopped)
             if drifted:
@@ -1679,6 +1873,13 @@ class FederatedTableMigrator:
         result.warnings += self._finishing(job)
         result = self._finish(job, result, self._state(job), "PUBLISHED", started)
         self._event_safe(job, "REPORT", detail=json.dumps(result.report()))
+        if self.report_dir:
+            from . import checks
+
+            problem = checks.write_report(self.report_dir, f"{job.run_id}__{parts(job.target, 3)[2]}", result.report())
+            if problem:
+                result.warnings.append(problem)
+                log.warning("%s: %s", job.target, problem)
         return result
 
     def _finish(self, job: _Job, result: Result, state: _State, status: str, started: float, note: str = "") -> Result:
@@ -1690,6 +1891,13 @@ class FederatedTableMigrator:
         result.quarantined = sum(int(r.get("held") or 0) for r in done)
         result.read_bytes, result.replanned = state.read_bytes, state.replans
         result.merkle_root = self._table_root(state) if state.plan and len(done) == len(state.plan) else ""
+        if self.merkle and status in ("PUBLISHED", "VERIFIED") and state.plan and not result.merkle_root:
+            large = [b.seq for b in state.plan if b.rows > merkle.MAX_LEAVES]
+            why = (f"range(s) {', '.join(str(seq) for seq in large[:5])} hold more than {merkle.MAX_LEAVES:,} rows"
+                   if large else "some ranges were verified without a tree (merkle was off, or an earlier version ran them)")
+            warning = f"no Merkle root was recorded: {why}. prove() is not available; every other check passed"
+            if warning not in result.warnings:
+                result.warnings.append(warning)
         result.digest_src = merkle.add([r["digest_src"] for r in done], 4) if any(r["digest_src"] for r in done) else ""
         result.digest_dbx = merkle.add([r["digest_dbx"] for r in done], 4) if any(r["digest_dbx"] for r in done) else ""
         result.seconds = time.monotonic() - started

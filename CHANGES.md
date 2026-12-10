@@ -1,3 +1,134 @@
+# Changes in 0.5.1
+
+A review of 0.5 for bugs, before its first live run. Seven defects, all in
+what 0.5 added; the copy path of 0.4 is unchanged. Four were reproduced
+before they were fixed, three were found by reading. Each has a test now.
+
+## Fixed
+
+- **The spot check reported identical rows as different when a column held
+  NaN.** NaN is not equal to itself in Python, so every sampled row with a NaN
+  in a FLOAT column counted as differing and the sign-off said NOT READY for
+  a copy that was right. Values are now compared the way the data means it
+  (NaN equals NaN, binary by content). Reproduced: 10 of 50 rows "differed".
+- **A tail load with nothing new failed the job.** `mode=tail` ended `EMPTY`
+  and returned exit code 1, so the task was marked failed and retried three
+  times, with a note about missing grants. For a tail load `EMPTY` is now a
+  success with a note that says what happened. `plan` and `migrate` still
+  fail on a source without rows. Reproduced.
+- **A source outage was reported as a problem with the largest document.**
+  When the range that goes first failed because SQL Server was down, the note
+  read "holds the largest document ... Fix this first". The note now says
+  what happened and quotes the error that was recorded, or says that the
+  range is not done when the run was stopped. Reproduced.
+- **The self-test's file check could pass on a platform that ignores the
+  limit.** It wrote 100 rows from as many partitions as the cluster has cores,
+  so 10 or more cores gave 10 or more files with or without the limit. It now
+  writes from one partition. Reproduced (2 files with the limit off on 2 cores).
+- **Self-test and sign-off were retried.** They ran as modes of the one job,
+  whose task has `max_retries: 3`. They now have a job of their own,
+  `migration_checks`, with the same cluster definition and entry point and no
+  retries. The load job's default is unchanged (`migrate`).
+- **The alert query fired for a self-test.** Query 9 of `sql/monitoring.sql`
+  now ignores `SELFTEST` events and needs a `RUN` event; the job records a
+  self-test under `selftest-<run id>`.
+- **The shipped `after_publish` failed on every tail load.** It runs again
+  after each one, and `ADD CONSTRAINT docs_pk` cannot be repeated. The config
+  now drops the constraint first (`DROP CONSTRAINT IF EXISTS`).
+
+Smaller: the spot check no longer raises when a sampled row has vanished from
+the copy (it is reported as a finding), and reads columns whose names need
+quoting; a sign-off that cannot be made prints NOT READY with the reason
+instead of a stack trace; `selftest(doc_mb=0)` skips the large-document check
+instead of failing it.
+
+## Tests
+
+52 tests (one new: every monitoring query runs against a real event log, and
+the alert must stay quiet for a published load and a self-test and fire for a
+stale one). The existing tests for the spot check, the largest-document
+range, the self-test and the job modes each gained the case that was missing.
+The test extra now includes PyYAML, for the checks on the bundle's two jobs.
+
+Still open, as in 0.5: nothing has run on Databricks, and the bundle has not
+been validated against a workspace.
+
+# Changes in 0.5
+
+0.5 follows a review of 0.4 against Databricks practice. It fixes four
+defects, adds a way to prove a workspace before a load and a way to sign a
+load off, and puts the project under packaging and CI. SQL Server is asked for
+nothing new during a load.
+
+## Fixed
+
+- **A proof was checked against its own root.** `verify_proof(proof)` returned
+  True for a proof built by hand for a document that was never in the table.
+  It is now `verify_proof(proof, root)`; the root is required and must come
+  from the run's report. `proof_root(proof)` says whether a proof holds
+  together. This changes the signature.
+- **Tables of small documents got no Merkle root, silently.** Ranges are cut
+  by bytes, so with 4 GB ranges and documents under 4 KB a range held more
+  rows than one tree takes; no root was recorded and nothing said so. The
+  planner now charges each row enough bytes that a range stays within
+  1,048,576 rows, `batch_rows` is capped the same way, and a published run
+  without a root carries a warning.
+- **Large documents could not be written or read back on default settings.**
+  Parquet checks page and row-group size only after 100 rows, and the reader
+  batches 4,096 values. A run now sets the two Parquet checks to the first
+  row and sizes the reader's batch from the largest planned document; the job
+  cluster sets the checks as well. See "Large documents" in the README for
+  the measurement.
+
+- **The pushdown guard did not fire on Spark 3.5.** That line of Spark (the
+  one Databricks Runtime 16.4 is built on) leaves an empty list of pushed
+  filters out of the formatted plan. A source that received no predicate at
+  all therefore looked like a plan this version cannot read, and went on to
+  the timed probe instead of being refused. The plain plan is now asked as
+  well. Found by running the tests on Spark 3.5, where one of the original 42
+  failed; all 51 now pass on Spark 3.5.10 and 4.0.5.
+
+## Added
+
+- **Self-test** (`selftest()`, job `mode=selftest`): ten platform checks and
+  four source checks, on your compute, reading no payload. The result is
+  written to `fm_log` as a `SELFTEST` event.
+- **Largest document first.** From 64 MB up (`CANARY_BYTES`), the range that
+  holds the largest document is copied and verified before any other. If
+  that fails, nothing else is read.
+- **`compare(change_marker=...)`** finds documents replaced by one of the same
+  length, the limit 0.4 listed as open.
+- **`spot_check()`** compares the columns the hash does not cover, on a sample
+  read by key without payload and hash.
+- **`signoff()`** (job `mode=signoff`): runs, compare, spot check and
+  quarantine in one report with a verdict.
+- **`report_dir`**: final reports and sign-offs as files that are never
+  overwritten, for a place the migration identity cannot rewrite.
+- **Job modes** `selftest`, `plan`, `migrate`, `tail`, `signoff` as one job
+  parameter.
+- **`after_publish` per table**, in `migrate()` and in `conf/tables.json`.
+  The shipped config named `id`, `created_at` and `docs_pk` for every table.
+- `pyproject.toml`, `pytest` entry, GitHub Actions CI (tests on Spark 3.5 and
+  4.0, lint, optional `bundle validate`), Dependabot, `RUNBOOK.md`,
+  `sql/monitoring.sql`.
+
+## Bundle
+
+- `migration_sp_app_id` has no default: `prod` does not validate without it.
+- `prod` sets `root_path` and gives the service principal `CAN_VIEW`, so it can
+  read the files it runs.
+- `conf/tables.json` sets `compression` to `uncompressed` for staging writes:
+  the payloads are already zipped.
+
+## Not done, on purpose
+
+- `migrator.py` is still one module. Splitting it would have made this change
+  hard to review before a live test; it is the next step after one.
+- The job still deploys workspace files, not a wheel (see the README).
+
+Still open: nothing has run on Databricks. The self-test and `RUNBOOK.md`
+exist to change that.
+
 # Changes in 0.4
 
 Two additions, both on Databricks only. SQL Server is asked for nothing new.
