@@ -514,8 +514,10 @@ class FederatedTableMigrator:
         xsd              None (well-formed only), the path of one XSD, or a
                          mapping {root element name or '*': path}. Put the
                          files where the workers can read them (a volume)
-        xml_encoding     override the encoding the documents declare, for
-                         documents whose declaration is wrong ('UTF-16LE')
+        xml_encoding     one encoding or a list of them, tried in order on a
+                         document that does not parse as it declares itself
+                         (['windows-1250', 'ISO-8859-2']). Correctly labelled
+                         documents are not touched by it
         max_unpacked_mb  a document that unpacks to more is TOO_LARGE (4096)
         ranges           validate at most this many ranges now (a first look)
         transport        how documents reach the Python workers: 'arrow'
@@ -532,6 +534,34 @@ class FederatedTableMigrator:
         from . import validation
 
         return validation.run(self, target, run_id, **options)
+
+    def extract(self, target: str, run_id: str, **options: Any) -> dict:
+        """Write the documents of a published run as readable XML: unpacked,
+        decoded and stored as text, one row per XML document, in a table of
+        its own next to the bronze table.
+
+        Container (zip, gzip, plain) and encoding are worked out per document
+        exactly as validate() does, so a column that mixes them comes out as
+        one column of text. It reads the Delta copy only.
+
+        into             the table to write (default: the target's name with
+                         `_xml` added). Key column as in the target, then
+                         entry, xml, encoding, status, error, sha256, xml_bytes
+        xml_encoding     fallback encodings for documents that do not parse
+                         as they declare themselves, as for validate()
+        max_unpacked_mb  a document that unpacks to more gets no text (1024;
+                         one cell of text holds less than 2 GB)
+        ranges, transport  as for validate()
+
+        The text differs from the original document in its first line only: a
+        byte order mark is dropped and a declared encoding is rewritten to
+        UTF-8. A document that does not parse gets a row with its status and
+        no text. Resumable. The bronze table stays the record: this table can
+        be dropped and made again. See extraction.run.
+        """
+        from . import extraction
+
+        return extraction.run(self, target, run_id, **options)
 
     def selftest(self, source: Optional[str] = None, key: Optional[str] = None, **options: Any) -> dict:
         """Prove on this compute what the local tests cannot: Delta, the rename

@@ -134,10 +134,26 @@ A document that passes is `VALID`, or `WELL_FORMED` when no XSD was given.
   core: a 46 MB document (one 30 MB text and two million small elements,
   16 MB zipped) took 1.6 s well-formed only and 4.1 s with an XSD, with about
   65 MB of memory on top of the payload; a single text is held whole.
-- **Any compression, any encoding.** The format is read from the bytes and
-  the encoding from the document. For documents whose declaration is wrong
-  (UTF-16 text that still says `encoding="utf-8"` is the usual case from SQL
-  Server), `xml_encoding="UTF-16LE"` overrides it.
+- **Any compression, any encoding, mixed in one column.** The format is read
+  from the bytes and the encoding from each document's own declaration or
+  byte order mark, so a column may hold UTF-8, UTF-16 and ISO-8859-2 side by
+  side.
+- **Wrong labels, without slowing the right ones.** A document that parses
+  as it declares itself is never read again for its encoding. Only one that
+  fails is retried: first in the encoding its first bytes prove (UTF-16 or
+  UTF-32 without a mark, UTF-8 under a UTF-16 label), then in the fallbacks
+  listed for the table, `"xml_encoding": ["windows-1250", "ISO-8859-2"]`, in
+  that order. If one parses, the document passes and its `encoding` says how
+  it was read: `windows-1250 (declared UTF-8)`. Measured on one core with
+  107 KB documents: 176 to 227 documents per second when labelled correctly,
+  157 when mislabelled.
+- **What a list cannot decide.** windows-1250 and ISO-8859-2 both decode any
+  bytes, so between such encodings the first in the list wins, for every
+  document. And a one-byte label never fails, so the reverse case, UTF-8
+  under a one-byte label, parses as garbled text: it is recognised from the
+  bytes and noted in `encoding` (`ISO-8859-2 (the bytes are valid UTF-8:
+  probably mislabelled)`), and the document is still read as declared. Query
+  12 in `sql/monitoring.sql` counts documents per encoding.
 - **Archives with attachments.** When an archive names any file `*.xml`,
   those are the documents and the other files are only unpacked. When it
   names none, every file must be a document.
@@ -176,6 +192,49 @@ and the log says so. XSD 1.0 only (lxml has no 1.1). Put the XSD files, with
 everything they include, on a Unity Catalog volume so that the workers can
 read them. Validation is CPU work: budget roughly the time of decompressing
 and parsing every document once, twice with an XSD.
+
+## Readable XML
+
+The bronze table holds every document as it left SQL Server: packed bytes, in
+whatever encoding it was written in. That is the right thing to keep and the
+wrong thing to query. `extract()` writes the same documents as plain text into
+a table of its own, on the Delta copy alone:
+
+```python
+report = m.extract("main.bronze.docs", run_id="docs-2026-12",
+                   xml_encoding=["windows-1250"])     # optional fallbacks, as for validate()
+print(report["text"])                                  # -> main.bronze.docs_xml
+```
+
+| Column | Holds |
+|---|---|
+| the key | the bronze row's key, with its name and type |
+| `entry` | the file's name inside a zip archive; empty for gzip and plain XML |
+| `xml` | the document as text |
+| `encoding` | how the bytes were read: `UTF-16`, or `windows-1250 (declared UTF-8)` for a mislabelled document |
+| `status`, `error` | `OK`, or why there is no text (`MALFORMED`, `CORRUPT`, `TOO_LARGE`, ...) |
+| `sha256`, `xml_bytes`, `run_id`, `seq`, `ts` | the payload it came from, its unpacked size, and the pass |
+
+- **One column of text from a mixed column.** Zip, gzip and plain XML, UTF-8,
+  UTF-16 and one-byte encodings, and wrong labels are handled per document by
+  the code validation uses, so both steps read a document the same way.
+- **What changes in the text.** Only the first line: a byte order mark is
+  dropped, and a declared encoding is rewritten to `UTF-8`, because that is
+  what the stored text is. Everything else is the document character for
+  character, line endings and CDATA included. Nothing is parsed into columns
+  and nothing is flattened: that is a later step, and this table is its input.
+- **One row per XML document.** An archive with several XML files gives
+  several rows under one key; other files in it are skipped. A document that
+  does not parse gets a row with its status and no text, so every key of the
+  bronze table is accounted for.
+- **Resumable** by range, like `validate()`. The table can be dropped and made
+  again; the bronze table stays the record. Other settings for the same run go
+  into another table (`into=`), never into the same one.
+- **Size.** A document is one cell, and a cell holds less than 2 GB, so
+  `max_unpacked_mb` (1024) is the ceiling; larger documents get `TOO_LARGE`.
+  Measured on one core: a 46 MB document took 1.6 s and four to five times
+  its size in memory. The table is as large as the unpacked documents, which
+  for XML is typically several times the bronze table.
 
 ## Proof
 
@@ -311,6 +370,7 @@ The job parameter `mode` says what a run does:
 | | `plan` | Plans every table and stops | One narrow pass per table |
 | | `tail` | Adds the rows above each target's largest key. Use a new `run_id`. Nothing new is a success | The new rows |
 | | `validate` | Checks every stored document as an archive, as XML and against the table's `"xsd"`. Use the run id of the load (or of the tail load) it should cover. Resumes | Nothing |
+| | `extract` | Writes every document as readable XML text into `<target>_xml` (or the table's `"xml_into"`). Use the run id of the load. Resumes | Nothing |
 | checks (`migration_checks`), never retried | `selftest` | Proves the compute and, for every table in the config, the federation hint and the key predicate (the default) | One key value and one count by key per table |
 | | `signoff` | Compares source and copy, spot-checks the other columns, prints READY or NOT READY | One narrow pass and 200 rows by key per table |
 
@@ -328,7 +388,7 @@ installs, tests and CI.
 
 ## What was tested, and what was not
 
-`python3 tests/test_local.py` (or `pytest`) runs 54 tests on a real local Spark, with zipped
+`python3 tests/test_local.py` (or `pytest`) runs 56 tests on a real local Spark, with zipped
 XML payloads whose hashes and digests are computed independently in Python.
 Every statement sent towards the source is recorded, and the tests assert how
 often the source was read: one narrow pass, each range once, and by-key reads
@@ -346,7 +406,9 @@ checks single payloads layer by layer (zip, gzip and plain; UTF-8, UTF-16 and
 ISO-8859-2; truncated, damaged, encrypted, oversized, malformed, invalid), the
 other validates a published table with broken documents in it, stops and
 resumes, loses a range mark on purpose, and asserts that the source was asked
-for nothing. All 54 pass on
+for nothing. 0.7 added two for `extract()`: one on single payloads (the text
+must equal the document in every packing and encoding), one on a published
+table. All 56 pass on
 Spark 3.5.10 (the line Databricks Runtime 16.4 is built on) and on Spark
 4.0.5; CI (`.github/workflows/ci.yml`) runs both on every pull request.
 

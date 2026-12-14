@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Job entry point: one config file, one run id, six things it can do.
+"""Job entry point: one config file, one run id, seven things it can do.
 
     python jobs/run_migration.py --config conf/tables.json --run-id docs-2026-12 --mode migrate
 
@@ -17,6 +17,9 @@
                     stored document as an archive, as XML and, when the table
                     entry has "xsd", against its schema. Reads the Delta copy
                     only. Resumes: validated ranges are skipped
+  --mode extract    after a load or a tail load, with ITS run id: write every
+                    document as readable XML text into <target>_xml (or the
+                    table entry's "xml_into"). Reads the Delta copy only. Resumes
   --mode signoff    after the last tail load: compare source and copy, spot-check
                     the other columns, print the sign-off report. One narrow pass
 
@@ -47,8 +50,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from federated_migrator import FederatedTableMigrator  # noqa: E402
 
-MODES = ("migrate", "plan", "selftest", "tail", "validate", "signoff")
-NOT_FOR_MIGRATE = ("change_marker", "xsd", "xml_encoding", "require_valid")  # keys only validate and signoff read
+MODES = ("migrate", "plan", "selftest", "tail", "validate", "extract", "signoff")
+NOT_FOR_MIGRATE = ("change_marker", "xsd", "xml_encoding", "require_valid", "xml_into")  # read by validate, extract, signoff
 
 
 def selected(tables: list, wanted: str | None) -> list:
@@ -91,15 +94,22 @@ def signoff(migrator: FederatedTableMigrator, tables: list) -> int:
     return 0 if all(report["ready"] for report in reports) else 1
 
 
-def validate(migrator: FederatedTableMigrator, tables: list, run_id: str) -> int:
+def validate(migrator: FederatedTableMigrator, tables: list, run_id: str, extract: bool = False) -> int:
+    """mode=validate, and mode=extract: both are a pass over the documents of each table."""
+    what = "Extraction" if extract else "Validation"
     reports = []
     for table in tables:
         try:
             target = migrator._target(table["source"], table.get("target"))
-            reports.append(migrator.validate(target, run_id, xsd=table.get("xsd"), xml_encoding=table.get("xml_encoding")))
+            if extract:
+                reports.append(migrator.extract(target, run_id, into=table.get("xml_into"),
+                                                xml_encoding=table.get("xml_encoding")))
+            else:
+                reports.append(migrator.validate(target, run_id, xsd=table.get("xsd"),
+                                                 xml_encoding=table.get("xml_encoding")))
         except Exception as exc:  # the next table still gets its pass
-            logging.getLogger("federated_migrator").error("validation of %s failed: %s", table["source"], exc)
-            reports.append({"complete": False, "text": f"Validation for {table['source']}\n  result      could not "
+            logging.getLogger("federated_migrator").error("%s of %s failed: %s", what.lower(), table["source"], exc)
+            reports.append({"complete": False, "text": f"{what} for {table['source']}\n  result      could not "
                                                        f"be made: {str(exc)[:500]}"})
     for report in reports:
         print(report["text"])
@@ -143,8 +153,8 @@ def main(argv=None) -> int:
         return selftest(migrator, tables, args.run_id, args.selftest_doc_mb)
     if args.mode == "signoff":
         return signoff(migrator, tables)
-    if args.mode == "validate":
-        return validate(migrator, tables, args.run_id)
+    if args.mode in ("validate", "extract"):
+        return validate(migrator, tables, args.run_id, extract=args.mode == "extract")
     common = {"dry_run": args.dry_run or args.mode == "plan", "takeover": args.takeover}
     if args.mode == "tail":
         common["append"] = True

@@ -136,3 +136,22 @@ FROM main.migration.fm_xml
 WHERE run_id = 'initial-load-1' AND status NOT IN ('VALID', 'WELL_FORMED')
 GROUP BY tbl, xsd, status
 ORDER BY documents DESC;
+
+-- 12) Validation: documents per encoding. A value with brackets is a document
+--     that was not read, or should not be read, the way it declares itself:
+--     "windows-1250 (declared UTF-8)" passed under a fallback encoding,
+--     "... (the bytes are valid UTF-8: probably mislabelled)" parses as declared
+--     but its text is likely garbled.
+SELECT tbl, xsd, encoding, COUNT(*) AS documents, MIN(k) AS example_key
+FROM main.migration.fm_xml
+WHERE run_id = 'initial-load-1'
+GROUP BY tbl, xsd, encoding
+ORDER BY documents DESC;
+
+-- 13) Extraction (mode=extract): how far each pass is, and rows without text.
+SELECT run_id, tbl, into_table, COUNT(*) AS ranges_extracted, SUM(documents) AS documents, SUM(rows) AS text_rows,
+       SUM(failed) AS rows_without_text, ROUND(SUM(secs) / 60, 1) AS minutes, MAX(ts) AS last_range
+FROM main.migration.fm_extract_ranges
+WHERE run_id = 'initial-load-1'
+GROUP BY run_id, tbl, into_table
+ORDER BY last_range DESC;

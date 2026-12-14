@@ -1532,9 +1532,9 @@ def test_job_modes_and_the_shipped_config():
     spec = importlib.util.spec_from_file_location("run_migration_modes", os.path.join(root, "jobs", "run_migration.py"))
     job = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(job)
-    assert job.MODES == ("migrate", "plan", "selftest", "tail", "validate", "signoff")
+    assert job.MODES == ("migrate", "plan", "selftest", "tail", "validate", "extract", "signoff")
     entry = {"source": "c.s.t", "key": "id", "change_marker": "rv", "after_publish": [], "xsd": "/x.xsd",
-             "xml_encoding": "UTF-16LE", "require_valid": True}
+             "xml_encoding": "UTF-16LE", "require_valid": True, "xml_into": "c.s.t_text"}
     assert job.for_migrate(entry) == {"source": "c.s.t", "key": "id", "after_publish": []}
     with open(os.path.join(root, "conf", "tables.json"), encoding="utf-8") as handle:
         config = json.load(handle)
@@ -1565,6 +1565,11 @@ def test_job_modes_and_the_shipped_config():
         checked = spark().sql(f"SELECT status, COUNT(*) AS n FROM {CTL}.fm_xml WHERE run_id = 'modes-1' GROUP BY status").collect()
         assert {r["status"]: r["n"] for r in checked} == {"WELL_FORMED": 40}, checked
         assert job.main(base + ["--run-id", "no-such-run", "--mode", "validate"]) == 1
+        # extract: the same documents as readable text, in <target>_xml
+        assert job.main(base + ["--run-id", "modes-1", "--mode", "extract"]) == 0
+        texts = spark().sql(f"SELECT status, COUNT(*) AS n, MIN(xml) AS first FROM {TGT}.mode_docs_xml GROUP BY status").collect()
+        assert [(r["status"], r["n"]) for r in texts] == [("OK", 40)] and texts[0]["first"].startswith("<"), texts
+        assert job.main(base + ["--run-id", "no-such-run", "--mode", "extract"]) == 1
         spark().createDataFrame([(900,) + documents(n=1)[0][1:]], DOC_SCHEMA).write.format("parquet").mode("append").saveAsTable(source)
         assert job.main(base + ["--run-id", "modes-1", "--mode", "signoff"]) == 1, "a new document on the source: not ready"
         assert job.main(base + ["--run-id", "modes-tail-1", "--mode", "tail"]) == 0 and count(f"{TGT}.mode_docs") == 41
@@ -1620,11 +1625,12 @@ def test_monitoring_queries_run_against_a_real_log():
     assert m.migrate(source, run_id="mon-1", **DOCS).status == "PUBLISHED"
     assert m.selftest(platform=False, source=source, key="id", run_id="mon-1")["ok"]  # the worst case: it shares the run id
     assert m.validate(f"{TGT}.mon_docs", "mon-1")["ok"]
+    assert m.extract(f"{TGT}.mon_docs", "mon-1")["ok"]
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     with open(os.path.join(root, "sql", "monitoring.sql"), encoding="utf-8") as handle:
         text = handle.read().replace("main.migration", CTL).replace("'initial-load-1'", "'mon-1'")
     queries = [q.strip() for q in re.split(r";\s*\n", text) if re.sub(r"--.*", "", q).strip()]
-    assert len(queries) == 11
+    assert len(queries) == 13
     results = [[r.asDict() for r in spark().sql(q).collect()] for q in queries]
     progress = [r for r in results[0] if r["tbl"] == f"{TGT}.mon_docs"]
     assert len(results[0]) == 1 and progress[0]["verified"] == progress[0]["ranges"] and progress[0]["pct_done"] == 100.0, results[0]
@@ -1633,6 +1639,8 @@ def test_monitoring_queries_run_against_a_real_log():
     assert results[8] == [], f"the alert fired for a published load or for a self-test: {results[8]}"
     assert len(results[9]) == 1 and results[9][0]["documents"] == 150 and results[9][0]["findings"] == 0, results[9]
     assert results[9][0]["ranges_validated"] == progress[0]["ranges"] and results[10] == [], (results[9], results[10])
+    assert [(r["encoding"], r["documents"]) for r in results[11]] == [("UTF-8", 150)], results[11]
+    assert [(r["documents"], r["text_rows"], r["rows_without_text"]) for r in results[12]] == [(150, 150, 0)], results[12]
 
     # ... and it does fire for a load that was started, is not published, and went silent.
     stale = make_source("mon_stale", rows)
@@ -1715,6 +1723,45 @@ def test_a_document_is_checked_in_layers_and_every_failure_has_its_own_name():
             assert found["status"] == "VALID" and found["encoding"] == encoding, (encoding, pack.__name__, found)
     assert status(b"\xef\xbb\xbf" + GOOD_XML)["status"] == "VALID", "a byte order mark is part of XML"
 
+    # Many encodings in one column, some under a wrong label. A document that parses as it declares
+    # itself is never read a second time for its encoding; one that does not is tried again, alone.
+    bare = "<doc id='7'><body>zażółć gęślą jaźń</body></doc>"
+    real_parse = xmlcheck._parse
+    parses = counting(xmlcheck, "_parse")
+    try:
+        assert status(zip_of(polish.format("UTF-16").encode("UTF-16")), schemas=None)["encoding"] == "UTF-16"
+        assert parses["n"] == 1, "a document that parses as declared is parsed once"
+        assert status(zip_of(polish.format("UTF-8").encode("windows-1250")), schemas=None, encoding=["UTF-16LE", "windows-1250"])["status"] == "WELL_FORMED"
+        assert parses["n"] == 1 + 3, "as declared, then the two fallbacks in order, and no further"
+    finally:
+        xmlcheck._parse = real_parse  # the module travels to the workers by value: leave it as it was
+    for data, read_as in ((bare.encode("utf-16-le"), "UTF-16LE (declared nothing)"),     # no mark, no declaration
+                          (bare.encode("utf-16-be"), "UTF-16BE (declared nothing)"),
+                          (polish.format("UTF-16").encode("utf-8"), "UTF-8 (declared UTF-16)")):
+        found = status(gzip_of(data))  # nothing configured: the document's own bytes say it
+        assert found["status"] == "VALID" and found["encoding"] == read_as and found["root"] == "doc", found
+    mislabelled = polish.format("UTF-8").encode("windows-1250")
+    as_declared = status(zip_of(mislabelled))
+    assert as_declared["status"] == "MALFORMED" and "encoding" in as_declared["error"], as_declared
+    found = status(zip_of(mislabelled), encoding=["UTF-16LE", "windows-1250", "ISO-8859-2"])
+    assert found["status"] == "VALID" and found["encoding"] == "windows-1250 (declared UTF-8)", "the first that parses, in the order given"
+    assert status(zip_of(mislabelled), encoding="windows-1250")["status"] == "VALID"
+    assert status(zip_of(mislabelled), encoding="windows-1250", schemas=None)["status"] == "WELL_FORMED"
+    no_id = polish.format("UTF-8").replace(" id='7'", "").encode("windows-1250")
+    assert status(zip_of(no_id), encoding=["windows-1250"])["status"] == "INVALID", "the XSD is applied under the encoding that was found"
+    still = status(zip_of(b"<doc id='1'>\n<body>x</bod></doc>"), encoding=["windows-1250", "UTF-16LE"])
+    assert still["status"] == "MALFORMED" and still["line"] == 2 and still["encoding"] is None, "no encoding repairs broken XML"
+    # a one-byte label never fails; UTF-8 under one is recognised and noted, a true one-byte document is not
+    silent = status(polish.format("ISO-8859-2").encode("utf-8"))
+    assert silent["status"] == "VALID" and silent["encoding"].startswith("ISO-8859-2 (the bytes are valid UTF-8"), silent
+    assert status(polish.format("ISO-8859-2").replace("zażółć gęślą jaźń", "plain").encode("utf-8"))["encoding"] == "ISO-8859-2"
+    three = status(zip_of(polish.format("UTF-16").encode("UTF-16"), polish.format("ISO-8859-2").encode("ISO-8859-2"), mislabelled),
+                   encoding=["windows-1250"])
+    assert three["status"] == "VALID" and three["entries"] == 3, "one archive, three encodings, one of them mislabelled"
+    assert xmlcheck.sniff_encoding(b"\xff\xfe\x00\x00<\x00\x00\x00") == ("UTF-32LE", None)
+    assert xmlcheck.sniff_encoding(b"<?xml version='1.0' encoding=\"Windows-1250\"?><a/>") == ("UTF-8", "Windows-1250")
+    assert xmlcheck.sniff_encoding(b"\x00\x01") == (None, None)
+
     # which XSD, if any
     assert status(packed, schemas=None)["status"] == "WELL_FORMED"
     assert status(packed, schemas={"doc": schemas["*"]})["status"] == "VALID"  # by the root element's name
@@ -1774,6 +1821,8 @@ def test_validation_reads_only_the_copy_resumes_by_range_and_feeds_the_signoff()
         1004: gzip_of(GOOD_XML),                                   # gzip: VALID
         1005: damaged(),                                           # CORRUPT, and an exact copy of the source
         1006: b"\x00\x01\x02 not a document",                      # UNKNOWN_FORMAT
+        # windows-1250 text that says UTF-8: MALFORMED as declared, VALID once the table lists the encoding
+        1007: zip_of("<?xml version='1.0' encoding='UTF-8'?><doc id='1007'><body>zażółć</body></doc>".encode("windows-1250")),
     }
     rows = good + [doc_row(doc_id, payload) for doc_id, payload in extra.items()]
     source, target = make_source("xml_docs", rows), f"{TGT}.xml_docs"
@@ -1796,10 +1845,10 @@ def test_validation_reads_only_the_copy_resumes_by_range_and_feeds_the_signoff()
     appends = counting(m, "_append")
     done = m.validate(target, rid, xsd=xsd)
     assert done["complete"] and done["validated"] == done["ranges"] == planned and appends["n"] == 2 * (planned - 2), done["text"]
-    assert done["documents"] == len(rows) and done["findings"] == 4 and not done["ok"] and not done["changed_ranges"]
-    assert done["by_status"] == {"VALID": 122, "MALFORMED": 1, "INVALID": 1, "CORRUPT": 1, "UNKNOWN_FORMAT": 1}, done["by_status"]
-    assert "4 document(s) with findings" in done["text"] and "key 1001: MALFORMED" in done["text"], done["text"]
-    assert [e["k"] for e in done["examples"]] == ["1001", "1002", "1005", "1006"]
+    assert done["documents"] == len(rows) and done["findings"] == 5 and not done["ok"] and not done["changed_ranges"]
+    assert done["by_status"] == {"VALID": 122, "MALFORMED": 2, "INVALID": 1, "CORRUPT": 1, "UNKNOWN_FORMAT": 1}, done["by_status"]
+    assert "5 document(s) with findings" in done["text"] and "key 1001: MALFORMED" in done["text"], done["text"]
+    assert [e["k"] for e in done["examples"]] == ["1001", "1002", "1005", "1006", "1007"]
     table = stored()
     assert len(table) == len(rows) and {k: v["ts"] for k, v in part.items()} == {k: table[k]["ts"] for k in part}, \
         "a validated range must not be validated again"
@@ -1813,6 +1862,17 @@ def test_validation_reads_only_the_copy_resumes_by_range_and_feeds_the_signoff()
     assert again["by_status"] == done["by_status"] and appends["n"] == 2 * (planned - 2), "nothing is left to do"
     since = tap.statements[len(asked):]
     assert since and not [q for q in since if qn(source) in q], "validation must not ask the source for anything"
+
+    # Fallback encodings for the table: the mislabelled document passes, and its row says how it was read.
+    listed = m.validate(target, rid, xsd=xsd, xml_encoding=["UTF-16LE", "windows-1250"])
+    assert listed["rules"] != done["rules"] and listed["findings"] == 4 and listed["by_status"]["VALID"] == 123, listed["text"]
+    relabelled = stored(f"xsd = '{listed['rules']}' AND encoding LIKE '%(declared%'")
+    assert {k: v["encoding"] for k, v in relabelled.items()} == {"1007": "windows-1250 (declared UTF-8)"}, relabelled
+    try:
+        m.validate(target, rid, xml_encoding=["utf-16-le"])
+        raise AssertionError("accepted an encoding name lxml does not know")
+    except ConfigError as exc:
+        assert "not an encoding lxml knows" in str(exc)
 
     # New rules are a new pass. A mark that was lost (driver gone between the two writes) costs no second check.
     real, lose = m._append, {"n": 1}
@@ -1832,14 +1892,14 @@ def test_validation_reads_only_the_copy_resumes_by_range_and_feeds_the_signoff()
     plain = m.validate(target, rid)
     m._append = real
     assert plain["complete"] and plain["rules"] != done["rules"] and plain["xsd"] is None, plain["text"]
-    assert plain["by_status"] == {"WELL_FORMED": 123, "MALFORMED": 1, "CORRUPT": 1, "UNKNOWN_FORMAT": 1}, plain["by_status"]
+    assert plain["by_status"] == {"WELL_FORMED": 123, "MALFORMED": 2, "CORRUPT": 1, "UNKNOWN_FORMAT": 1}, plain["by_status"]
     assert len(stored(f"xsd = '{plain['rules']}'")) == len(rows) == count(
         f"{CTL}.fm_xml", f"run_id = '{rid}' AND xsd = '{plain['rules']}'"), "a range written twice"
 
     # The sign-off reports it, and decides on it only when asked to.
     options = dict(source_bytes="bytes_src", payload="payload", source_hash="sha256_src")
     report = m.signoff(source, "id", **options)
-    assert report["ready"] and report["validation"]["findings"] == 3 and "validation  126 document(s)" in report["text"], report["text"]
+    assert report["ready"] and report["validation"]["findings"] == 4 and "validation  127 document(s)" in report["text"], report["text"]
     strict = m.signoff(source, "id", require_valid=True, **options)
     assert not strict["ready"] and "validation has findings" in strict["reasons"][0], strict["text"]
 
@@ -1878,6 +1938,143 @@ def test_validation_reads_only_the_copy_resumes_by_range_and_feeds_the_signoff()
     except ConfigError as exc:
         assert "not published" in str(exc)
     assert validation.summary(m, f"{TGT}.never_validated", {"x"}) is None
+
+
+def test_documents_come_out_as_readable_text_whatever_their_packing_and_encoding():
+    """xmlcheck.texts on bytes alone: what extract() writes for one payload. No Spark."""
+    from federated_migrator import xmlcheck
+
+    def one(data, **options):
+        rows = xmlcheck.texts(data, **options)
+        assert len(rows) == 1, rows
+        return rows[0]
+
+    # packed three ways, the text is the same, and nothing in it changed
+    plain = GOOD_XML.decode()
+    for pack, entry in ((zip_of, "a.xml"), (gzip_of, ""), (bytes, "")):
+        row = one(pack(GOOD_XML), expect=hashlib.sha256(pack(GOOD_XML)).digest())
+        assert (row["status"], row["xml"], row["entry"]) == ("OK", plain, entry), (pack.__name__, row)
+        assert row["xml_bytes"] == len(GOOD_XML) and row["sha256"] == hashlib.sha256(pack(GOOD_XML)).hexdigest()
+
+    # every encoding ends as the same text; only the declaration now says what the text is
+    polish = "<?xml version='1.0' encoding='{}'?><doc id='7'>\r\n<body>zażółć gęślą jaźń &amp; <![CDATA[<raw>]]></body></doc>"
+    as_utf8 = polish.format("UTF-8")
+    for encoding in ("UTF-16", "ISO-8859-2", "UTF-8", "windows-1250"):
+        row = one(gzip_of(polish.format(encoding).encode(encoding)))
+        assert row["status"] == "OK" and row["xml"] == as_utf8 and row["encoding"] == encoding, (encoding, row)
+    assert one(b"\xef\xbb\xbf" + as_utf8.encode())["xml"] == as_utf8, "a byte order mark is not part of the text"
+    double = one('<?xml version="1.0" encoding="ISO-8859-2" standalone="yes"?><a>ł</a>'.encode("iso-8859-2"))["xml"]
+    assert double == '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><a>ł</a>', double
+    assert one(b"<a>no declaration: nothing to rewrite, encoding= in the text stays</a>")["xml"].endswith("stays</a>")
+
+    # wrong labels: read as validation reads them, and the row says how
+    bare = "<doc id='7'><body>zażółć</body></doc>"
+    assert one(bare.encode("utf-16-le"))["xml"] == bare and one(bare.encode("utf-16-be"))["encoding"] == "UTF-16BE (declared nothing)"
+    row = one(polish.format("UTF-16").encode("utf-8"))
+    assert row["xml"] == as_utf8 and row["encoding"] == "UTF-8 (declared UTF-16)", row
+    mislabelled = zip_of(polish.format("UTF-8").encode("windows-1250"))
+    refused = one(mislabelled)
+    assert refused["status"] == "MALFORMED" and refused["xml"] is None and refused["error"], "no text for what does not parse"
+    row = one(mislabelled, encoding=["UTF-16LE", "windows-1250"])
+    assert row["status"] == "OK" and row["xml"] == as_utf8 and row["encoding"] == "windows-1250 (declared UTF-8)", row
+
+    # one row per XML document of an archive; an attachment is not a document
+    two = xmlcheck.texts(zip_of(GOOD_XML, polish.format("UTF-16").encode("UTF-16")))
+    assert [(r["entry"], r["status"], r["xml"]) for r in two] == [("a.xml", "OK", plain), ("b.xml", "OK", as_utf8)], two
+    half = xmlcheck.texts(zip_of(GOOD_XML, b"<doc id='2'><body>x</doc>"))
+    assert [(r["entry"], r["status"], r["xml"] is None) for r in half] == [("a.xml", "OK", False), ("b.xml", "MALFORMED", True)]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("scan.pdf", b"%PDF-1.7 not xml")
+        archive.writestr("Doc.XML", GOOD_XML)
+    assert [(r["entry"], r["xml"]) for r in xmlcheck.texts(buf.getvalue())] == [("Doc.XML", plain)]
+
+    # what cannot be opened gives a row that says why, and no text
+    packed = zip_of(GOOD_XML)
+    for data, status, options in ((None, "EMPTY", {}), (b"\x00\x01\x02 no", "UNKNOWN_FORMAT", {}), (packed[:-30], "CORRUPT", {}),
+                                  (damaged(), "CORRUPT", {}), (packed, "HASH_MISMATCH", {"expect": hashlib.sha256(b"x").digest()}),
+                                  (zip_of(b"<a>" + b" " * 3_000_000 + b"</a>"), "TOO_LARGE", {"max_unpacked": 1_000_000})):
+        row = one(data, **options)
+        assert row["status"] == status and row["xml"] is None and row["error"], (status, row)
+    assert xmlcheck.as_text("<a/>".encode("utf-32"), "UCS-4") == "<a/>"
+
+
+def test_extract_writes_readable_xml_next_to_the_bronze_table_and_resumes():
+    rows = documents(n=90, outliers=0)
+    extra = {
+        1001: zip_of(b"<doc id='1001'><body>x</bod></doc>"),                       # MALFORMED: a row, no text
+        1003: GOOD_XML,                                                             # not packed
+        1004: gzip_of("<?xml version='1.0' encoding='UTF-16'?><doc id='1004'><body>zażółć</body></doc>".encode("UTF-16")),
+        1005: damaged(),                                                            # CORRUPT
+        1007: zip_of("<?xml version='1.0' encoding='UTF-8'?><doc id='1007'><body>zażółć</body></doc>".encode("windows-1250")),
+        1008: zip_of(GOOD_XML, b"<doc id='2'><body>second file</body></doc>"),     # two documents under one key
+    }
+    rows = rows + [doc_row(doc_id, payload) for doc_id, payload in extra.items()]
+    source, target, into = make_source("text_docs", rows), f"{TGT}.text_docs", f"{TGT}.text_docs_xml"
+    m, tap = migrator(batch_gb=12_000 / 1024**3)
+    rid = run_id("text")
+    assert m.migrate(source, run_id=rid, **DOCS).status == "PUBLISHED"
+    asked = list(tap.statements)
+    planned = len(events(rid, target, "PLAN"))
+    assert planned > 4, planned
+
+    def stored(table=into):
+        return spark().sql(f"SELECT * FROM {table}").collect()
+
+    first = m.extract(target, rid, xml_encoding=["windows-1250"], ranges=2)
+    assert first["into"] == into and first["extracted"] == 2 and not first["complete"] and "not finished" in first["text"], first["text"]
+    early = {(r["id"], r["entry"]): r["ts"] for r in stored()}
+    assert 0 < len(early) < len(rows)
+    done = m.extract(target, rid, xml_encoding=["windows-1250"])
+    assert done["complete"] and done["extracted"] == done["ranges"] == planned and not done["changed_ranges"], done["text"]
+    assert done["documents"] == len(rows) and done["rows"] == len(rows) + 1 and done["failed"] == 2 and not done["ok"], done["text"]
+    assert done["by_status"] == {"OK": 95, "MALFORMED": 1, "CORRUPT": 1}, done["by_status"]
+    assert "2 row(s) without text" in done["text"], done["text"]
+    table = {(r["id"], r["entry"]): r for r in stored()}
+    assert len(table) == len(stored()) == len(rows) + 1, "one row per document, none twice"
+    assert all(table[key]["ts"] == ts for key, ts in early.items()), "an extracted range must not be extracted again"
+    assert dict(spark().table(into).dtypes)["id"] == "bigint", "the key keeps its type"
+    # the text is the document
+    by_id = {r[0]: r[2] for r in rows}
+    for doc_id in (1, 45, 90):
+        archive = zipfile.ZipFile(io.BytesIO(by_id[doc_id]))
+        assert table[(doc_id, archive.namelist()[0])]["xml"] == archive.read(archive.namelist()[0]).decode("utf-8")
+    assert table[(1003, "")]["xml"] == GOOD_XML.decode() and table[(1003, "")]["encoding"] == "UTF-8"
+    assert table[(1004, "")]["xml"] == "<?xml version='1.0' encoding='UTF-8'?><doc id='1004'><body>zażółć</body></doc>"
+    assert table[(1007, "a.xml")]["xml"] == "<?xml version='1.0' encoding='UTF-8'?><doc id='1007'><body>zażółć</body></doc>"
+    assert table[(1007, "a.xml")]["encoding"] == "windows-1250 (declared UTF-8)"
+    assert [table[(1008, e)]["xml"] for e in ("a.xml", "b.xml")] == [GOOD_XML.decode(), "<doc id='2'><body>second file</body></doc>"]
+    for doc_id, entry, status in ((1001, "a.xml", "MALFORMED"), (1005, "a.xml", "CORRUPT")):
+        row = table[(doc_id, entry)]
+        assert row["status"] == status and row["xml"] is None and row["error"], row
+    assert all(r["sha256"] == hashlib.sha256(by_id[r["id"]]).hexdigest() for r in table.values()), "each row names its payload"
+    since = tap.statements[len(asked):]
+    assert since and not [q for q in since if qn(source) in q], "extraction must not ask the source for anything"
+
+    appends = counting(m, "_append")
+    again = m.extract(target, rid, xml_encoding=["windows-1250"])
+    assert again["by_status"] == done["by_status"] and appends["n"] == 0, "nothing is left to do"
+    # other settings would put every document into the table a second time: refused, another table is fine
+    try:
+        m.extract(target, rid)
+        raise AssertionError("mixed two readings of the same documents in one table")
+    except ConfigError as exc:
+        assert "other settings" in str(exc)
+    strict = m.extract(target, rid, into=f"{TGT}.text_docs_strict", transport="rows")  # no fallbacks, no Arrow
+    assert strict["complete"] and strict["by_status"] == {"OK": 94, "MALFORMED": 2, "CORRUPT": 1}, strict["text"]
+    assert {r["id"] for r in stored(f"{TGT}.text_docs_strict") if r["status"] == "MALFORMED"} == {1001, 1007}
+    for bad, said in ((dict(into=target), "cannot be the table it is read from"), (dict(max_unpacked_mb=5000), "max_unpacked_mb"),
+                      (dict(xml_encoding=["utf-16-le"]), "not an encoding lxml knows")):
+        try:
+            m.extract(target, rid, **bad)
+            raise AssertionError(f"accepted {bad}")
+        except ConfigError as exc:
+            assert said in str(exc), exc
+    try:
+        m.extract(target, "no-such-run")
+        raise AssertionError("extracted a run that does not exist")
+    except ConfigError as exc:
+        assert "not published" in str(exc)
 
 
 def main(argv):

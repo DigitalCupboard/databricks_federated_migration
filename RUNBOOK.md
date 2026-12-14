@@ -128,9 +128,20 @@ data. Look at the first findings it prints: a status that hits every document
 is a setting, not the data. `UNKNOWN_FORMAT` everywhere means the payload is
 packed in a way this version does not read; `MALFORMED` everywhere with an
 encoding error means the documents declare one encoding and are stored in
-another (set `"xml_encoding"`); `INVALID` everywhere means the XSD is not the
+another (list the real ones in `"xml_encoding"`; only documents that fail as
+declared are retried with them); `INVALID` everywhere means the XSD is not the
 one these documents were written against. Query 11 in `sql/monitoring.sql`
 lists findings by kind.
+
+### Step 5c. Readable XML for the test table (optional)
+
+Run the load job with `mode=extract` and the run id of step 3. It writes
+`<target>_xml` with one row of text per document.
+
+Must be true: `ranges N of N extracted`. Open a few rows: `xml` is the
+document, readable, with national characters intact. Rows whose `status` is
+not `OK` have no text and say why; if step 5b listed fallback encodings in
+`"xml_encoding"`, the same list applies here.
 
 ### Step 6. The large table
 

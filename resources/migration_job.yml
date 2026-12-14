@@ -32,7 +32,8 @@ resources:
         enabled: true
 
       parameters:
-        # What a run does here: migrate | plan | tail | validate (jobs/run_migration.py).
+        # What a run does here: migrate | plan | tail | validate | extract (jobs/run_migration.py).
+        # extract writes every document as readable XML text into <target>_xml.
         # validate checks every stored document as an archive, as XML and against
         # its XSD, on the Delta copy only; it resumes, so a retry is cheap.
         # The self-test and the sign-off have a job of their own below, because

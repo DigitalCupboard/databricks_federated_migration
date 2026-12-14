@@ -1,3 +1,86 @@
+# Changes in 0.7
+
+0.7 adds readable XML: the stored documents unpacked, decoded and written as
+text. The copy path and validation are unchanged, and SQL Server is asked for
+nothing.
+
+## Added
+
+- **`extract(target, run_id, into=...)`** (job `mode=extract`): one row per
+  XML document in `<target>_xml`, with the key, the document as text, the
+  encoding it was read in, and a status. See "Readable XML" in the README.
+- **The same reading as validation.** Container and encoding come from the
+  code `validate()` uses, including the fallback encodings of 0.6.1, so a
+  column that mixes zip, gzip and plain XML in several encodings becomes one
+  column of text.
+- **The text is the document.** It is decoded from the bytes, not written out
+  again by a parser, so whitespace, line endings, comments and CDATA are kept.
+  Two things change, in the first line only: a byte order mark is dropped and
+  a declared encoding is rewritten to UTF-8.
+- **Every key is accounted for.** A document that does not parse, or a payload
+  that cannot be opened, gets a row with its status and error and no text.
+- **Resumable by range**, with its marks in `fm_extract_ranges`. A pass with
+  other settings is refused for the same table and goes into another one.
+- Monitoring query 13: progress of an extraction.
+
+## Decisions worth knowing
+
+- Nothing is parsed into columns and no nested structure is flattened. This
+  table is the input for that step, which depends on your schemas.
+- A document labelled with a one-byte encoding whose bytes are valid UTF-8 is
+  read as it declares itself, as in validation, and the `encoding` column
+  carries the note. Its text is probably garbled; list such keys with query 12.
+- `mode=extract` ends successfully when every range is extracted, whatever
+  the statuses, like `mode=validate`.
+- The table is about as large as the unpacked documents.
+
+## Tests
+
+56 tests (two new). As in 0.6, on Spark 3.5.10 the documents reached the
+Python workers as plain rows on the development machine (its Java 21 is not
+supported by that Spark's Arrow); on Spark 4.0.5 both ways were tested.
+
+Still open: nothing has run on Databricks, and the bundle has not been
+validated against a workspace.
+
+# Changes in 0.6.1
+
+Columns that hold documents in many encodings, some of them under a wrong
+label. In 0.6 `xml_encoding` forced one encoding on every document of a pass,
+which broke the documents that were labelled correctly.
+
+## Changed
+
+- **`xml_encoding` is now a list of fallbacks** (a single name still works).
+  Every document is parsed as it declares itself first. Only a document that
+  fails is tried again: in the encoding its own first bytes prove, then in
+  the listed encodings, in order. A correctly labelled document is parsed
+  exactly once, as before.
+- **Detected without configuration:** UTF-16 and UTF-32 without a byte order
+  mark or declaration, and UTF-8 under a UTF-16 label.
+- **The result says how a document was read:** `encoding` holds
+  `windows-1250 (declared UTF-8)` for a document that passed under a
+  fallback.
+- **UTF-8 under a one-byte label is noted.** Such a document parses without
+  an error and its text is garbled. It is recognised from the bytes and
+  marked in `encoding`; the status is unchanged.
+- An encoding name lxml does not know is refused before the pass starts.
+- Monitoring query 12: documents per encoding.
+
+## What this cannot do
+
+One-byte encodings decode any bytes, so between windows-1250 and ISO-8859-2
+the first in the list is taken for every mislabelled document. A document
+that mixes encodings inside one XML file is damaged text; it stays
+`MALFORMED`, or parses with garbled characters.
+
+## Tests
+
+54 tests, the two validation tests extended: mixed encodings in one column
+and in one archive, three kinds of wrong label, the order of the fallbacks,
+the XSD applied under the encoding that was found, and a count proving that a
+correctly labelled document is parsed once.
+
 # Changes in 0.6
 
 0.6 adds validation of the documents themselves. Until now the tool proved

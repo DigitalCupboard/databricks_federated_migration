@@ -46,9 +46,17 @@ def tables(m: Any) -> tuple:
     return f"{m.control_schema}.{DOCS}", f"{m.control_schema}.{RANGES}"
 
 
-def rules(xsd: Any, encoding: Optional[str], max_unpacked: Optional[int]) -> tuple:
+def rules(xsd: Any, encoding: Any, max_unpacked: Optional[int]) -> tuple:
     """(spec, id, description) of a pass. Compiles every XSD once on the driver,
     so that a schema that cannot be used fails here and not once per document."""
+    if encoding is None or encoding == "" or encoding == []:
+        fallbacks = None
+    elif isinstance(encoding, str):
+        fallbacks = [encoding]
+    elif isinstance(encoding, (list, tuple)) and all(isinstance(name, str) and name for name in encoding):
+        fallbacks = list(encoding)
+    else:
+        raise ConfigError("xml_encoding is the name of an encoding or a list of names")
     if xsd is None or xsd == "":
         spec = None
     elif isinstance(xsd, str):
@@ -65,22 +73,31 @@ def rules(xsd: Any, encoding: Optional[str], max_unpacked: Optional[int]) -> tup
         except OSError as exc:
             raise ConfigError(f"the XSD {path} cannot be read: {exc}") from exc
     try:
+        from lxml import etree
+
+        for name in fallbacks or []:
+            try:
+                etree.XMLParser(encoding=name)
+            except LookupError as exc:
+                raise ConfigError(f"xml_encoding {name!r} is not an encoding lxml knows here: write it as in an XML "
+                                  "declaration (UTF-16LE, windows-1250, ISO-8859-2)") from exc
         xmlcheck.load_schemas(spec)
-        xmlcheck.versions()
+    except ConfigError:
+        raise
     except ImportError as exc:
         raise ConfigError("validation needs the Python package lxml on the driver and on the workers "
                           "(Databricks Runtime has it; elsewhere: pip install lxml)") from exc
     except Exception as exc:  # noqa: BLE001 - lxml's own errors for a schema it cannot compile
         raise ConfigError(f"an XSD of {sorted((spec or {}).values())} does not compile (lxml supports XSD 1.0): "
                           f"{str(exc)[:500]}") from exc
-    ident = hashlib.sha256(json.dumps([hashes, encoding, max_unpacked], sort_keys=True).encode()).hexdigest()[:16]
-    return spec, ident, {"xsd": spec, "xsd_sha256": hashes, "xml_encoding": encoding, "max_unpacked": max_unpacked}
+    ident = hashlib.sha256(json.dumps([hashes, fallbacks, max_unpacked], sort_keys=True).encode()).hexdigest()[:16]
+    return spec, ident, {"xsd": spec, "xsd_sha256": hashes, "xml_encoding": fallbacks, "max_unpacked": max_unpacked}
 
 
 TRANSPORTS = ("arrow", "rows")
 
 
-def _checker(spec: Any, max_unpacked: Optional[int], encoding: Optional[str]) -> dict:
+def _checker(spec: Any, max_unpacked: Optional[int], encoding: Any) -> dict:
     """The check, wrapped for both ways of getting documents to the Python workers."""
     try:  # by value: the workers get the code itself and need no installed package
         from pyspark import cloudpickle
@@ -146,9 +163,10 @@ def _batch_settings(m: Any, plan: list) -> dict:
     return settings
 
 
-def run(m: Any, target: str, run_id: str, *, xsd: Any = None, xml_encoding: Optional[str] = None,
-        max_unpacked_mb: Optional[int] = 4096, ranges: Optional[int] = None, transport: Optional[str] = None) -> dict:
-    """Validate the documents of one published run. See FederatedTableMigrator.validate."""
+def documents_of(m: Any, target: str, run_id: str, purpose: str) -> tuple:
+    """What a pass over the documents of a published run needs: the full name of
+    the table, the run's state, and the key (name, type, SQL), the payload and
+    the recorded hash as SQL expressions on that table."""
     try:
         target = ".".join(parts(target, 3))
     except ConfigError:
@@ -156,23 +174,30 @@ def run(m: Any, target: str, run_id: str, *, xsd: Any = None, xml_encoding: Opti
     m._ensure_log()
     state = m._state_of(run_id, target)
     if not state.plan or not state.published:
-        raise ConfigError(f"run {run_id!r} of {target} is not published: validation reads the published table, "
+        raise ConfigError(f"run {run_id!r} of {target} is not published: {purpose} reads the published table, "
                           "range by range as that run verified it")
     try:
         _, _, key_name, payload, source_hash = json.loads(state.fingerprint)[:5]
     except (TypeError, ValueError) as exc:
         raise ConfigError(f"the settings of run {run_id!r} cannot be read back from the log") from exc
     if not payload:
-        raise ConfigError(f"run {run_id!r} of {target} has no payload column: there is no document to validate")
+        raise ConfigError(f"run {run_id!r} of {target} has no payload column: there is no document for {purpose}")
     columns = {f.name.lower(): (f.name, f.dataType.simpleString()) for f in m.spark.table(qn(target)).schema.fields}
     for name in (key_name, payload):
         if name.lower() not in columns:
             raise ConfigError(f"{target} has no column {name}")
-    k, p = qi(columns[key_name.lower()][0]), qi(columns[payload.lower()][0])
+    key, key_type = columns[key_name.lower()]
     recorded = "CAST(NULL AS BINARY)"  # no hash column: the bytes are still hashed, there is nothing to hold them against
     if (source_hash or m.hash_column).lower() in columns:
         hash_column, hash_type = columns[(source_hash or m.hash_column).lower()]
         recorded = qi(hash_column) if hash_type == "binary" else f"try_to_binary({qi(hash_column)}, 'hex')"
+    return target, state, key, key_type, qi(key), qi(columns[payload.lower()][0]), recorded
+
+
+def run(m: Any, target: str, run_id: str, *, xsd: Any = None, xml_encoding: Any = None,
+        max_unpacked_mb: Optional[int] = 4096, ranges: Optional[int] = None, transport: Optional[str] = None) -> dict:
+    """Validate the documents of one published run. See FederatedTableMigrator.validate."""
+    target, state, _, _, k, p, recorded = documents_of(m, target, run_id, "validation")
 
     limit = int(max_unpacked_mb) * 1024 * 1024 if max_unpacked_mb else None
     spec, ident, described = rules(xsd, xml_encoding, limit)
@@ -187,7 +212,7 @@ def run(m: Any, target: str, run_id: str, *, xsd: Any = None, xml_encoding: Opti
 
     names = [name for name, _ in xmlcheck.FIELDS]
     if todo:
-        checker = _checker(spec, limit, xml_encoding)
+        checker = _checker(spec, limit, described["xml_encoding"])
         transport, workers = probe(m, checker, transport)
         log.info("%s validation %s: %d of %d range(s) to do, workers run %s (%s)", target, ident, len(todo),
                  len(state.plan), workers or "the check", transport)
